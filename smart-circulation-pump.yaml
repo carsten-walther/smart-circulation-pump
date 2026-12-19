@@ -1,0 +1,2137 @@
+# ═══════════════════════════════════════════════════════════
+#  Smart Circulation Pump (SmartCirc)
+#  Home Assistant
+# ═══════════════════════════════════════════════════════════
+#
+# Selbstlernende Steuerung der Warmwasser-Zirkulationspumpe, komplett in
+# nativem ESPHome-YAML (globals/script/lambda).
+#
+# Hardware: CYD (Sunton ESP32-2432S024R, 2.4", ILI9341 + XPT2046-Touch), wie
+# ../CYD-Alarm-Clock/cyd-alarm-clock.yaml. Display/Touch/RGB-LED werden genutzt,
+# der onboard-Lautsprecher und der LDR nicht (keine Audio-/Auto-Dimm-Funktion).
+#
+# Sensorik: zwei DS18B20 (Outlet, Return) an einem gemeinsamen 1-Wire-Bus
+# (GPIO21), per Adresse unterschieden - die CYD-Erweiterungsbuchse stellt neben
+# GPIO21/22/35 keine weiteren freien, ausgangsfähigen Pins bereit, daher kein
+# zweiter Bus wie bei der UEDX4646-Variante des Originals. Pumpenrelais an
+# GPIO22. GPIO35 bleibt frei (input-only, ungenutzt).
+#
+# Erstes Boot: Die Log-Ausgabe beim Start listet unter "Found devices:" die
+# gefundenen 1-Wire-Adressen (0x...). Die beiden address:-Platzhalter unten
+# damit ersetzen.
+#
+# Abweichungen vom Original (siehe README dort für den vollen Funktionsumfang):
+#  - Kein rundes AMOLED-Display, keine Rotary-Encoder-Bedienung, kein Smart-Plug
+#    - stattdessen ein 320x240-Touchscreen mit einer an das Seitenverhältnis
+#    angepassten GUI (Hauptseite + Lernmatrix-Tagesansicht) und direktem
+#    GPIO-Relais.
+#  - Statt des handgeschriebenen Flash-Formats mit Magic-Word/Version/Checksum
+#    nutzt die Lernmatrix ESPHomes eingebauten globals: restore_value-Mechanismus.
+#  - Kein physischer Taster: Start/Stopp, Lernen ein/aus und Matrix-Reset sind
+#    eigene Bedienelemente (Button/Switch) statt Tastendruck-Dauer.
+#  - Der Matrix-Editor (Tag/Von/Bis/Modus/Wert/Anwenden) ist - wie im Original -
+#    nur über Home Assistant/Web-UI bedienbar, nicht auf dem Display.
+#  - Die Lernmatrix-JSON-Textsensor-Ausgabe kann wie im Original per
+#    Home-Assistant-REST-Sensor abgeholt werden (der HA-Status ist auf 255
+#    Zeichen begrenzt, die volle Matrix passt da nicht hinein) - siehe
+#    web_server-Endpunkt /text_sensor/Learning%20Matrix%20JSON.
+#
+# $> esphome run smart-circulation-pump.yaml
+
+substitutions:
+
+  project_name: smart-circulation-pump
+  author_name: carsten-walther
+  friendly_name: Zirkulationspumpe
+  comment: Selbstlernende Steuerung der Warmwasser-Zirkulationspumpe (SmartCirc)
+  version: 2026.12.19
+  area: Keller
+
+  #
+  # GPIOs - CYD (Sunton ESP32-2432S024R), siehe ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+  #
+  PIN_BACKLIGHT: GPIO27
+  PIN_LED_RED: GPIO4
+  PIN_LED_GREEN: GPIO17
+  PIN_LED_BLUE: GPIO16
+
+  PIN_SPI_CLK: GPIO14
+  PIN_SPI_MOSI: GPIO13
+  PIN_SPI_MISO: GPIO12
+
+  PIN_DISPLAY_CS: GPIO15
+  PIN_DISPLAY_DC: GPIO2
+
+  PIN_TOUCH_CS: GPIO33
+  PIN_TOUCH_IRQ: GPIO36
+
+  # Erweiterungsbuchse des CYD - einziger freier Bus für die beiden DS18B20
+  PIN_ONEWIRE: GPIO21
+  # Erweiterungsbuchse des CYD - Pumpenrelais
+  PIN_PUMP_RELAY: GPIO22
+
+  #
+  # Komponenten-Parameter, die nicht zur Laufzeit änderbar sein müssen
+  # (im Original ebenfalls feste esphome_hotcirc:-Parameter, "Shipped"-Werte)
+  #
+  ANTI_STAGNATION_RUNTIME: "15"            # s
+  THERMAL_STAGNATION_DELTA: "2.0"          # °C
+  THERMAL_STAGNATION_MIN_RETURN: "40.0"    # °C
+  THERMAL_STAGNATION_RUNTIME: "10"         # s
+  THERMAL_STAGNATION_COOLDOWN: "1800"      # s
+
+  #
+  # Fonts - gleiche Quellen wie ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+  #
+  glyphs: " !%()+,-./0123456789:<>?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜäöüß°·#$&'*;=@_|"
+  font_text: "gfonts://Barlow@500"
+  font_digits: "gfonts://Barlow Condensed@600"
+
+#
+# https://esphome.io/components/esphome
+#
+esphome:
+  name: "${project_name}"
+  friendly_name: "${friendly_name}"
+  comment: "${comment}"
+  area: "${area}"
+  min_version: 2026.11.0
+
+  project:
+    name: "${author_name}.${project_name}"
+    version: "${version}"
+
+  on_boot:
+    - priority: -100
+      then:
+        - component.update: hc_ts_firmware
+        - script.execute: hc_rebuild_matrix_json
+        - script.execute: hc_refresh_matrix_view
+        - script.execute: hc_update_gui_state
+
+#
+# https://esphome.io/components/esp32
+#
+esp32:
+  board: esp32dev
+  flash_mode: qio
+  flash_frequency: 80MHz
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      minimum_chip_revision: "3.1"
+      sram1_as_iram: true
+
+#
+# https://esphome.io/components/preferences
+#
+preferences:
+  flash_write_interval: 5min
+
+#
+# https://esphome.io/components/wifi
+#
+wifi:
+  id: wifi_id
+  networks:
+    - ssid: !secret wifi_ssid_1
+      password: !secret wifi_password_1
+    - ssid: !secret wifi_ssid_2
+      password: !secret wifi_password_2
+  domain: .local
+  fast_connect: True
+  power_save_mode: NONE
+  ap:
+    ssid: "${project_name}"
+    password: !secret wifi_ap_password
+
+#
+# https://esphome.io/components/captive_portal
+#
+captive_portal:
+
+#
+# https://esphome.io/components/ota
+#
+ota:
+  #
+  # https://esphome.io/components/ota/esphome
+  #
+  - platform: esphome
+    encryption: # reuses the api: encryption key
+
+#
+# https://esphome.io/components/api
+#
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: 0s
+
+#
+# https://esphome.io/components/web_server
+#
+web_server:
+  port: 80
+  version: 3
+  local: True
+  # No firmware upload through the web UI: its /update endpoint is plaintext and
+  # would bypass the encrypted ota platform above.
+  ota: false
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password
+
+#
+# https://esphome.io/components/time
+#
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Berlin
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - 2.pool.ntp.org
+
+#
+# https://esphome.io/components/logger
+#
+logger:
+  level: INFO
+
+#
+# https://esphome.io/components/debug
+#
+debug:
+  update_interval: 300s
+
+#
+# https://esphome.io/components/one_wire
+#
+one_wire:
+  - platform: gpio
+    id: hc_onewire_bus
+    pin: ${PIN_ONEWIRE}
+
+#
+# https://esphome.io/components/output
+#
+output:
+
+  - platform: ledc
+    id: backlight_pwm
+    pin: ${PIN_BACKLIGHT}
+
+  # On-board RGB-LED, active low - spiegelt den SmartCirc-Zustand wie der
+  # "radiale Hintergrund-Glow" des Original-Displays
+  - platform: ledc
+    id: led_r
+    pin:
+      number: ${PIN_LED_RED}
+      inverted: true
+  - platform: ledc
+    id: led_g
+    pin:
+      number: ${PIN_LED_GREEN}
+      inverted: true
+  - platform: ledc
+    id: led_b
+    pin:
+      number: ${PIN_LED_BLUE}
+      inverted: true
+
+#
+# https://esphome.io/components/light
+#
+light:
+
+  - platform: monochromatic
+    id: backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+  - platform: rgb
+    id: hc_state_led
+    red: led_r
+    green: led_g
+    blue: led_b
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+
+#
+# https://esphome.io/components/spi
+#
+spi:
+  - id: spi_bus
+    clk_pin: ${PIN_SPI_CLK}
+    mosi_pin: ${PIN_SPI_MOSI}
+    miso_pin:
+      number: ${PIN_SPI_MISO}
+      ignore_strapping_warning: true
+
+#
+# https://esphome.io/components/touchscreen/xpt2046
+#
+touchscreen:
+  platform: xpt2046
+  spi_id: spi_bus
+  cs_pin: ${PIN_TOUCH_CS}
+  interrupt_pin: ${PIN_TOUCH_IRQ}
+  threshold: 400
+  calibration:
+    x_min: 270
+    x_max: 3870
+    y_min: 420
+    y_max: 3790
+  transform:
+    swap_xy: false
+    mirror_x: false
+    mirror_y: false
+
+#
+# https://esphome.io/components/font
+#
+font:
+  - file: "${font_digits}"
+    id: hc_f_temp
+    size: 40
+    bpp: 4
+    glyphs: "0123456789-.°"
+  - file: "${font_text}"
+    id: hc_f20
+    size: 20
+    bpp: 4
+    glyphs: "${glyphs}"
+  - file: "${font_text}"
+    id: hc_f16
+    size: 16
+    bpp: 4
+    glyphs: "${glyphs}"
+  - file: "${font_text}"
+    id: hc_f13
+    size: 13
+    bpp: 4
+    glyphs: "${glyphs}"
+  - file: "${font_text}"
+    id: hc_f11
+    size: 11
+    bpp: 4
+    glyphs: "${glyphs}"
+
+#
+# https://esphome.io/components/globals
+#
+globals:
+
+  #
+  # Lernmatrix: 7 Tage (Mo=0 ... So=6) x 48 Halbstunden-Slots, 0-255, flach als
+  # 336-Byte-Array (Index = Tag*48+Slot). ESPHomes globals: restore_value kann
+  # ein zweidimensionales C-Array nicht per initial_value konstruieren (ein
+  # std::array<uint8_t[48],7> lässt sich nicht aus einer verschachtelten
+  # Initialisiererliste bauen) - flach funktioniert wie das vorhandene
+  # type: float[3]-Beispiel, nur größer. Ersetzt zugleich das
+  # Magic-Word/Checksum-Format des Originals.
+  #
+  - id: hc_matrix
+    type: uint8_t[336]
+    restore_value: true
+    initial_value: >-
+      {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 20, 49, 91, 132, 150, 134, 96, 61, 48, 57, 79, 101, 110, 101, 78, 51, 30, 18, 17, 27, 48, 78, 115, 152, 180, 190, 180, 152, 115, 78, 47, 26, 12, 5,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 20, 49, 91, 132, 150, 134, 96, 61, 48, 57, 79, 101, 110, 101, 78, 51, 30, 18, 17, 27, 48, 78, 115, 152, 180, 190, 180, 152, 115, 78, 47, 26, 12, 5}
+
+  # Gleitender Mittelwert der Outlet-Temperatur direkt nach einem
+  # temperaturgeführten Pumpenlauf (90/10-EWMA). NAN = noch kein Lauf seit Boot.
+  - id: hc_outlet_baseline
+    type: float
+    restore_value: true
+    initial_value: 'NAN'
+
+  # Wasserzug-Erkennung (siehe hc_water_draw_eval)
+  - id: hc_draw_prev_temp
+    type: float
+    restore_value: false
+    initial_value: 'NAN'
+  - id: hc_draw_prev_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: hc_draw_tracking
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: hc_draw_start_temp
+    type: float
+    restore_value: false
+    initial_value: 'NAN'
+  - id: hc_draw_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # millis() startet bei 0 nach jedem Boot: "0" hier bedeutet automatisch
+  # "seit Boot kein Zug erkannt" - genau die Semantik, die der Vacation-Mode
+  # braucht ("24 h seit letztem Zug, oder seit Boot, wenn noch keiner da war").
+  - id: hc_last_draw_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  - id: hc_last_pump_run_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: hc_last_disinfection_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: hc_last_thermal_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: hc_thermal_condition_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # 30 min Sperre für Wasserzug-Erkennung/Zeitplan nach einem Anti-Stagnation-Lauf
+  - id: hc_anti_stagnation_lock_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # Schlüssel (Jahr*1000+Tag_im_Jahr) des Tages, an dem zuletzt die tägliche
+  # Decay bzw. der wöchentliche Anti-Stagnation-Lauf ausgeführt wurde.
+  - id: hc_last_decay_day_key
+    type: int32_t
+    restore_value: true
+    initial_value: '-1'
+  - id: hc_last_anti_stagnation_day_key
+    type: int32_t
+    restore_value: true
+    initial_value: '-1'
+  # Schlüssel (Tag_im_Jahr*48+Slot) des zuletzt per Zeitplan ausgelösten Slots
+  - id: hc_last_scheduled_key
+    type: int32_t
+    restore_value: false
+    initial_value: '-1'
+
+  # Pumpen-Laufzustand
+  - id: hc_pump_running
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: hc_pump_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: hc_pump_start_return_temp
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: hc_pump_trigger_reason
+    type: std::string
+    restore_value: false
+  - id: hc_pump_energy_joules
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: hc_g_last_energy_kwh
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: hc_g_last_duration_s
+    type: float
+    restore_value: false
+    initial_value: '0'
+
+  # Welcher Wochentag (0=Mo...6=So) gerade in der Lernmatrix-Tagesansicht
+  # auf dem Display angezeigt wird
+  - id: hc_matrix_view_day
+    type: int
+    restore_value: false
+    initial_value: '0'
+
+#
+# https://esphome.io/components/script
+#
+script:
+
+  #
+  # Wasserzug-Erkennung
+  #
+  # Wird von jedem neuen Outlet-Messwert aufgerufen (1 s Intervall). Algorithmus
+  # 1:1 nach der Original-README: Start bei rate >= 0.010 °C/s und delta > 0.03 °C,
+  # Bestätigung nach >= 15 s Tracking-Dauer und Gesamtanstieg >= Schwelle, Abbruch
+  # bei Gesamtanstieg < -0.1 °C oder keiner Bestätigung nach 30 s.
+  #
+  - id: hc_water_draw_eval
+    mode: single
+    parameters:
+      temp: float
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // Pausiert während die Pumpe läuft und 30 min nach Anti-Stagnation
+          const bool locked_out = id(hc_pump_running) ||
+              (id(hc_anti_stagnation_lock_ms) != 0 &&
+               (now - id(hc_anti_stagnation_lock_ms)) < 1800000UL);
+          if (locked_out) {
+            id(hc_draw_prev_temp) = temp;
+            id(hc_draw_prev_ms) = now;
+            id(hc_draw_tracking) = false;
+            return;
+          }
+
+          if (!std::isnan(id(hc_draw_prev_temp))) {
+            const float elapsed_s = (now - id(hc_draw_prev_ms)) / 1000.0f;
+            if (elapsed_s > 0) {
+              const float delta = temp - id(hc_draw_prev_temp);
+              const float rate = delta / elapsed_s;
+
+              if (id(hc_draw_tracking)) {
+                const float total_rise = temp - id(hc_draw_start_temp);
+                const uint32_t tracking_ms = now - id(hc_draw_start_ms);
+                const float threshold = id(hc_num_outlet_rise).state;
+
+                if (total_rise < -0.1f) {
+                  id(hc_draw_tracking) = false;
+                } else if (tracking_ms >= 15000UL && total_rise >= threshold) {
+                  id(hc_draw_tracking) = false;
+                  id(hc_last_draw_ms) = now;
+                  ESP_LOGI("smartcirc", "Wasserzug bestätigt: +%.2f°C in %u ms", total_rise, (unsigned) tracking_ms);
+
+                  if (id(sntp_time).now().is_valid() && id(hc_sw_learning_enable).state) {
+                    const auto t = id(sntp_time).now();
+                    const int row = (t.day_of_week + 5) % 7;       // 0=Mo .. 6=So
+                    const int slot = t.hour * 2 + (t.minute >= 30 ? 1 : 0);
+                    const int v = (int) id(hc_matrix)[row * 48 + slot] + 40;
+                    id(hc_matrix)[row * 48 + slot] = (uint8_t) std::min(v, 255);
+                    id(hc_rebuild_matrix_json)->execute();
+                    id(hc_refresh_matrix_view)->execute();
+                  }
+
+                  if (now - id(hc_last_pump_run_ms) > 1800000UL || id(hc_last_pump_run_ms) == 0) {
+                    id(hc_try_start_pump)->execute(std::string("Water Draw"), true);
+                  }
+                } else if (tracking_ms > 30000UL) {
+                  id(hc_draw_tracking) = false;
+                }
+              } else if (rate >= 0.010f && delta > 0.03f) {
+                id(hc_draw_tracking) = true;
+                id(hc_draw_start_temp) = id(hc_draw_prev_temp);
+                id(hc_draw_start_ms) = now;
+              }
+            }
+          }
+
+          id(hc_draw_prev_temp) = temp;
+          id(hc_draw_prev_ms) = now;
+
+  #
+  # Versuch, die Pumpe zu starten: prüft "schon an", Enable-Switch (außer
+  # Anti-Stagnation) und - falls verlangt - die Mindest-Rücklauftemperatur.
+  #
+  - id: hc_try_start_pump
+    mode: single
+    parameters:
+      reason: std::string
+      respect_min_return: bool
+    then:
+      - lambda: |-
+          if (id(hc_pump_running)) return;
+          if (reason != "Anti-Stagnation" && !id(hc_sw_pump_enable).state) {
+            ESP_LOGD("smartcirc", "%s: Pumpe deaktiviert, kein Start", reason.c_str());
+            return;
+          }
+          if (respect_min_return && id(hc_return_temp).state >= id(hc_num_min_return_temp).state) {
+            ESP_LOGD("smartcirc", "%s: Rücklauf bereits >= Minimum, übersprungen", reason.c_str());
+            return;
+          }
+          id(hc_start_pump)->execute(reason);
+
+  #
+  # Pumpe einschalten
+  #
+  - id: hc_start_pump
+    mode: single
+    parameters:
+      reason: std::string
+    then:
+      - lambda: |-
+          id(hc_sw_pump_relay).turn_on();
+          id(hc_pump_running) = true;
+          id(hc_pump_start_ms) = millis();
+          id(hc_pump_start_return_temp) = id(hc_return_temp).state;
+          id(hc_pump_trigger_reason) = reason;
+          id(hc_pump_energy_joules) = 0.0f;
+          ESP_LOGI("smartcirc", "Pumpe gestartet: %s", reason.c_str());
+      - script.execute: hc_update_gui_state
+
+  #
+  # Pumpe ausschalten, Baseline/Energie/Dauer aktualisieren
+  #
+  - id: hc_stop_pump
+    mode: single
+    then:
+      - lambda: |-
+          const uint32_t elapsed_ms = millis() - id(hc_pump_start_ms);
+          id(hc_sw_pump_relay).turn_off();
+          id(hc_pump_running) = false;
+
+          id(hc_g_last_duration_s) = elapsed_ms / 1000.0f;
+          id(hc_g_last_energy_kwh) = id(hc_pump_energy_joules) / 3600000.0f;
+
+          const std::string reason = id(hc_pump_trigger_reason);
+          if (reason == "Water Draw" || reason == "Scheduled" || reason == "Manual Button") {
+            const float outlet = id(hc_outlet_temp).state;
+            if (std::isnan(id(hc_outlet_baseline))) {
+              id(hc_outlet_baseline) = outlet;
+            } else {
+              id(hc_outlet_baseline) = 0.9f * id(hc_outlet_baseline) + 0.1f * outlet;
+            }
+          }
+          id(hc_last_pump_run_ms) = millis();
+          ESP_LOGI("smartcirc", "Pumpe gestoppt nach %.0f s (%s)", elapsed_ms / 1000.0f, reason.c_str());
+      - component.update: hc_sensor_last_energy
+      - component.update: hc_sensor_last_duration
+      - script.execute: hc_update_gui_state
+
+  #
+  # Baut die Lernmatrix-JSON (siehe README-Schema: {"eco_level":.., "days":[{"name":..,"values":[...]}]})
+  #
+  - id: hc_rebuild_matrix_json
+    mode: restart
+    then:
+      - lambda: |-
+          std::string json = "{\"eco_level\":" + std::to_string((int) id(hc_num_eco_level).state) + ",\"days\":[";
+          static const char *names[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+          for (int d = 0; d < 7; d++) {
+            json += std::string("{\"name\":\"") + names[d] + "\",\"values\":[";
+            for (int s = 0; s < 48; s++) {
+              json += std::to_string(id(hc_matrix)[d * 48 + s]);
+              if (s < 47) json += ",";
+            }
+            json += "]}";
+            if (d < 6) json += ",";
+          }
+          json += "]}";
+          id(hc_ts_matrix_json).publish_state(json);
+
+  #
+  # Setzt die Lernmatrix auf das Standardmuster zurück (sehr langer Tastendruck im Original)
+  #
+  - id: hc_reset_matrix
+    mode: single
+    then:
+      - lambda: |-
+          static const uint8_t defaults[7][48] = {
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 19, 78, 156, 156, 78, 19, 2, 0, 0, 1, 5, 21, 55, 99, 120, 99, 55, 21, 7, 6, 14, 31, 61, 103, 149, 186, 200, 186, 149, 103, 61, 31, 14, 5, 2, 1, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 20, 49, 91, 132, 150, 134, 96, 61, 48, 57, 79, 101, 110, 101, 78, 51, 30, 18, 17, 27, 48, 78, 115, 152, 180, 190, 180, 152, 115, 78, 47, 26, 12, 5},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 20, 49, 91, 132, 150, 134, 96, 61, 48, 57, 79, 101, 110, 101, 78, 51, 30, 18, 17, 27, 48, 78, 115, 152, 180, 190, 180, 152, 115, 78, 47, 26, 12, 5}
+          };
+          memcpy(id(hc_matrix), defaults, sizeof(defaults));
+          ESP_LOGI("matrix_edit", "Lernmatrix auf Standardmuster zurückgesetzt");
+      - script.execute: hc_rebuild_matrix_json
+      - script.execute: hc_refresh_matrix_view
+      - lambda: 'global_preferences->sync();'
+
+  #
+  # Wendet den Matrix-Editor (Tag/Von/Bis/Modus/Wert) an, siehe README "Editing the Matrix"
+  #
+  - id: hc_apply_matrix_edit
+    mode: single
+    then:
+      - lambda: |-
+          const std::string day = id(hc_sel_matrix_day).current_option().str();
+          const std::string from_s = id(hc_sel_matrix_from).current_option().str();
+          const std::string to_s = id(hc_sel_matrix_to).current_option().str();
+          const std::string mode = id(hc_sel_matrix_mode).current_option().str();
+          const uint8_t value = (uint8_t) id(hc_num_matrix_edit_value).state;
+          const uint8_t eco = (uint8_t) id(hc_num_eco_level).state;
+
+          auto parse_slot = [](const std::string &s) -> int {
+            const int h = (s[0] - '0') * 10 + (s[1] - '0');
+            const int m = (s[3] - '0') * 10 + (s[4] - '0');
+            return h * 2 + (m >= 30 ? 1 : 0);
+          };
+          const int from_slot = parse_slot(from_s);
+          const int to_slot = parse_slot(to_s); // exklusiv
+
+          int rows[7];
+          int n_rows = 0;
+          if (day == "Mon-Fri") {
+            for (int d = 0; d < 5; d++) rows[n_rows++] = d;
+          } else if (day == "Sat-Sun") {
+            rows[n_rows++] = 5;
+            rows[n_rows++] = 6;
+          } else if (day == "All") {
+            for (int d = 0; d < 7; d++) rows[n_rows++] = d;
+          } else {
+            static const char *names[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+            for (int d = 0; d < 7; d++)
+              if (day == names[d]) rows[n_rows++] = d;
+          }
+
+          int changed = 0;
+          for (int i = 0; i < n_rows; i++) {
+            const int d = rows[i];
+            for (int s = from_slot; s < to_slot && s < 48; s++) {
+              uint8_t &cell = id(hc_matrix)[d * 48 + s];
+              if (mode == "Set") cell = value;
+              else if (mode == "Add") cell = (uint8_t) std::min(255, (int) cell + value);
+              else if (mode == "Subtract") cell = (uint8_t) std::max(0, (int) cell - value);
+              else if (mode == "Set to ECO level") cell = eco;
+              changed++;
+            }
+          }
+          ESP_LOGI("matrix_edit", "%s %s %s..%s: %d Slots geändert", day.c_str(), mode.c_str(), from_s.c_str(), to_s.c_str(), changed);
+      - script.execute: hc_rebuild_matrix_json
+      - script.execute: hc_refresh_matrix_view
+      - lambda: 'global_preferences->sync();'
+
+  #
+  # Aktualisiert die 24 Stunden-Segmente der Lernmatrix-Tagesansicht auf dem
+  # Display für den aktuell gewählten Wochentag (hc_matrix_view_day). Zeigt je
+  # Stunde den höheren der beiden darunterliegenden Halbstunden-Werte - auf dem
+  # 2,4"-Display sind 48 einzelne Balken zu schmal zum Ablesen, die Logik und
+  # das JSON rechnen weiterhin mit der vollen 48-Slot-Auflösung.
+  #
+  - id: hc_refresh_matrix_view
+    mode: restart
+    then:
+      - lambda: |-
+          static const uint32_t palette[5] = {0x2A2E38, 0x3B6FA8, 0x3BA85C, 0xD98A2D, 0xD94D4D};
+          lv_obj_t *segs[24] = {
+            id(hc_seg_00), id(hc_seg_01), id(hc_seg_02), id(hc_seg_03), id(hc_seg_04), id(hc_seg_05),
+            id(hc_seg_06), id(hc_seg_07), id(hc_seg_08), id(hc_seg_09), id(hc_seg_10), id(hc_seg_11),
+            id(hc_seg_12), id(hc_seg_13), id(hc_seg_14), id(hc_seg_15), id(hc_seg_16), id(hc_seg_17),
+            id(hc_seg_18), id(hc_seg_19), id(hc_seg_20), id(hc_seg_21), id(hc_seg_22), id(hc_seg_23),
+          };
+          const int row = id(hc_matrix_view_day);
+          const uint8_t eco = (uint8_t) id(hc_num_eco_level).state;
+          for (int h = 0; h < 24; h++) {
+            const uint8_t v0 = id(hc_matrix)[row * 48 + h * 2];
+            const uint8_t v1 = id(hc_matrix)[row * 48 + h * 2 + 1];
+            const uint8_t v = std::max(v0, v1);
+            uint32_t c;
+            if (v == 0) c = palette[0];
+            else if (v < 50) c = palette[1];
+            else if (v < 120) c = palette[2];
+            else if (v < 190) c = palette[3];
+            else c = palette[4];
+            if (v >= eco) c = 0xE0C840;
+            lv_obj_set_style_bg_color(segs[h], lv_color_hex(c), LV_PART_MAIN);
+          }
+      - lvgl.label.update:
+          id: hc_lbl_matrix_day
+          text: !lambda |-
+            static const char *names[7] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
+            return std::string("Learning Matrix - ") + names[id(hc_matrix_view_day)];
+
+  #
+  # Aktualisiert Hauptseite (Status, ENABLED-Badge, ECO, WiFi, Vacation) und die RGB-LED
+  #
+  - id: hc_update_gui_state
+    mode: restart
+    then:
+      - lvgl.widget.update:
+          id: hc_top_strip
+          bg_color: !lambda |-
+            if (!id(hc_sw_pump_enable).state) return lv_color_hex(0x5A6070);
+            if (id(hc_pump_running)) return lv_color_hex((id(hc_pump_trigger_reason) == "Disinfection") ? 0xE040FB : 0xFFB340);
+            return lv_color_hex(0x4FA3E3);
+      - lvgl.label.update:
+          id: hc_lbl_status
+          text: !lambda |-
+            if (!id(hc_sw_pump_enable).state) return std::string("Disabled");
+            if (id(hc_pump_running)) return std::string("Running: ") + id(hc_pump_trigger_reason);
+            return std::string("Standby");
+          text_color: !lambda |-
+            if (!id(hc_sw_pump_enable).state) return lv_color_hex(0x5A6070);
+            if (id(hc_pump_running)) return lv_color_hex((id(hc_pump_trigger_reason) == "Disinfection") ? 0xE040FB : 0xFFB340);
+            return lv_color_hex(0x4FA3E3);
+      - lvgl.label.update:
+          id: hc_lbl_enabled_badge
+          text: !lambda 'return id(hc_sw_pump_enable).state ? std::string("ENABLED") : std::string("DISABLED");'
+          text_color: !lambda 'return lv_color_hex(id(hc_sw_pump_enable).state ? 0x4FA3E3 : 0x5A6070);'
+      - lvgl.label.update:
+          id: hc_lbl_eco
+          text: !lambda 'return std::string("ECO ") + std::to_string((int) id(hc_num_eco_level).state);'
+      - lvgl.label.update:
+          id: hc_lbl_wifi
+          text: !lambda 'return str_sprintf("WiFi %.0f dBm", id(hc_sensor_wifi_db).state);'
+      - lvgl.label.update:
+          id: hc_lbl_vacation
+          text: !lambda |-
+            return ((millis() - id(hc_last_draw_ms)) > 86400000UL) ? std::string("Vacation Mode") : std::string("");
+      - if:
+          condition:
+            switch.is_off: hc_sw_led_enable
+          then:
+            - light.turn_off:
+                id: hc_state_led
+                transition_length: 0s
+          else:
+            - light.turn_on:
+                id: hc_state_led
+                transition_length: 0s
+                red: !lambda |-
+                  if (!id(hc_sw_pump_enable).state) return 0.35f;
+                  if (id(hc_pump_running)) return (id(hc_pump_trigger_reason) == "Disinfection") ? 0.88f : 1.0f;
+                  return 0.31f;
+                green: !lambda |-
+                  if (!id(hc_sw_pump_enable).state) return 0.35f;
+                  if (id(hc_pump_running)) return (id(hc_pump_trigger_reason) == "Disinfection") ? 0.25f : 0.70f;
+                  return 0.64f;
+                blue: !lambda |-
+                  if (!id(hc_sw_pump_enable).state) return 0.35f;
+                  if (id(hc_pump_running)) return (id(hc_pump_trigger_reason) == "Disinfection") ? 0.98f : 0.25f;
+                  return 0.89f;
+
+#
+# https://esphome.io/components/interval
+#
+interval:
+
+  #
+  # Hauptschleife (entspricht loop() der Original-Komponente): Stop-Bedingung,
+  # Vacation-Mode, tägliche Decay, Zeitplan, Desinfektion, thermische Stagnation,
+  # Anti-Stagnation. Reihenfolge wie im Original.
+  #
+  - interval: 1s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // --- Energie-Integration während die Pumpe läuft ---
+          if (id(hc_pump_running)) {
+            const float flow_lps = id(hc_num_pump_flow_rate).state / 60.0f;
+            const float d_t = id(hc_outlet_temp).state - id(hc_return_temp).state;
+            if (!std::isnan(d_t) && d_t > 0) {
+              id(hc_pump_energy_joules) += flow_lps * d_t * 4186.0f; // * 1 s
+            }
+          }
+
+          // --- Stop-Bedingung ---
+          if (id(hc_pump_running)) {
+            const uint32_t elapsed = now - id(hc_pump_start_ms);
+            const std::string reason = id(hc_pump_trigger_reason);
+            bool stop = false;
+            if (elapsed >= 480000UL) {
+              stop = true; // Sicherheits-Maximum (MAX_RUN_TIME)
+            } else if (reason == "Anti-Stagnation") {
+              if (elapsed >= (uint32_t) (${ANTI_STAGNATION_RUNTIME} * 1000)) stop = true;
+            } else if (reason == "Thermal-Stagnation Flush") {
+              if (elapsed >= (uint32_t) (${THERMAL_STAGNATION_RUNTIME} * 1000)) stop = true;
+            } else if (reason != "Disinfection") {
+              // Water Draw, Scheduled, Manual Button: temperaturgeführt
+              if (elapsed >= 30000UL) {
+                const float rise = id(hc_return_temp).state - id(hc_pump_start_return_temp);
+                if (rise >= (id(hc_num_return_rise).state - 0.2f)) stop = true;
+              }
+            }
+            // Disinfection: läuft bis zum Sicherheits-Maximum oben durch
+            if (stop) {
+              id(hc_stop_pump)->execute();
+            }
+          }
+
+          // --- Vacation-Mode (abgeleitet, kein eigener Zustand) ---
+          const bool vacation = (now - id(hc_last_draw_ms)) > 86400000UL;
+          const bool time_valid = id(sntp_time).now().is_valid();
+
+          // --- Tägliche Decay ---
+          if (!vacation && time_valid) {
+            const auto t = id(sntp_time).now();
+            const int32_t decay_key = (int32_t) t.year * 1000 + (int32_t) t.day_of_year;
+            if (decay_key != id(hc_last_decay_day_key)) {
+              for (int i = 0; i < 336; i++) {
+                id(hc_matrix)[i] = (uint8_t) (id(hc_matrix)[i] * 0.98f);
+              }
+              id(hc_last_decay_day_key) = decay_key;
+              id(hc_rebuild_matrix_json)->execute();
+              id(hc_refresh_matrix_view)->execute();
+              ESP_LOGI("learning", "Tägliche Decay angewendet (x0.98)");
+            }
+          }
+
+          // --- Zeitplan: Slot >= ECO-Level, höchstens einmal pro Slot ---
+          if (!vacation && time_valid && !id(hc_pump_running)) {
+            const auto t = id(sntp_time).now();
+            const int row = (t.day_of_week + 5) % 7;
+            const int slot = t.hour * 2 + (t.minute >= 30 ? 1 : 0);
+            const int32_t key = (int32_t) t.day_of_year * 48 + slot;
+            if (key != id(hc_last_scheduled_key) && id(hc_matrix)[row * 48 + slot] >= (uint8_t) id(hc_num_eco_level).state) {
+              id(hc_last_scheduled_key) = key;
+              id(hc_try_start_pump)->execute(std::string("Scheduled"), true);
+            }
+          }
+
+          // --- Desinfektion: Outlet weit über Baseline, 1 h Cooldown ---
+          if (!vacation && !id(hc_pump_running) && !std::isnan(id(hc_outlet_baseline)) &&
+              (id(hc_last_disinfection_ms) == 0 || (now - id(hc_last_disinfection_ms)) > 3600000UL)) {
+            const float rise = id(hc_outlet_temp).state - id(hc_outlet_baseline);
+            if (rise >= id(hc_num_disinfection_rise).state) {
+              id(hc_last_disinfection_ms) = now;
+              id(hc_try_start_pump)->execute(std::string("Disinfection"), false);
+            }
+          }
+
+          // --- Thermische Stagnation: 10 s Haltebedingung, 30 min Cooldown ---
+          if (!vacation && !id(hc_pump_running)) {
+            const bool cond = id(hc_return_temp).state >= ${THERMAL_STAGNATION_MIN_RETURN} &&
+                (id(hc_outlet_temp).state - id(hc_return_temp).state) < ${THERMAL_STAGNATION_DELTA};
+            if (cond) {
+              if (id(hc_thermal_condition_start_ms) == 0) {
+                id(hc_thermal_condition_start_ms) = now;
+              } else if ((now - id(hc_thermal_condition_start_ms)) >= 10000UL &&
+                         (id(hc_last_thermal_ms) == 0 ||
+                          (now - id(hc_last_thermal_ms)) > (uint32_t) (${THERMAL_STAGNATION_COOLDOWN} * 1000))) {
+                id(hc_last_thermal_ms) = now;
+                id(hc_thermal_condition_start_ms) = 0;
+                id(hc_try_start_pump)->execute(std::string("Thermal-Stagnation Flush"), false);
+              }
+            } else {
+              id(hc_thermal_condition_start_ms) = 0;
+            }
+          }
+
+          // --- Anti-Stagnation: So 03:00-03:05, nur wenn deaktiviert/Vacation, 1x/Woche ---
+          if (time_valid && !id(hc_pump_running)) {
+            const auto t = id(sntp_time).now();
+            const bool disabled_or_vacation = !id(hc_sw_pump_enable).state || vacation;
+            if (disabled_or_vacation && t.day_of_week == 1 && t.hour == 3 && t.minute < 5) {
+              const int32_t key = (int32_t) t.year * 1000 + (int32_t) t.day_of_year;
+              if (key != id(hc_last_anti_stagnation_day_key)) {
+                id(hc_last_anti_stagnation_day_key) = key;
+                id(hc_anti_stagnation_lock_ms) = now;
+                id(hc_try_start_pump)->execute(std::string("Anti-Stagnation"), false);
+              }
+            }
+          }
+      - script.execute: hc_update_gui_state
+
+  # Sicherheitsnetz, falls die ECO-Level-/Edit-/Decay-getriebenen Updates etwas verpassen
+  - interval: 5min
+    then:
+      - script.execute: hc_rebuild_matrix_json
+
+#
+# https://esphome.io/components/switch
+#
+switch:
+
+  # Pumpenrelais. Nicht direkt in HA sichtbar - Steuerung läuft über die
+  # SmartCirc-Logik bzw. den "Run Circulation Pump"-Button.
+  - platform: gpio
+    id: hc_sw_pump_relay
+    pin: ${PIN_PUMP_RELAY}
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+  #
+  # Circulation Pump Enable
+  #
+  # Master-Schalter für automatischen und manuellen Pumpenbetrieb.
+  #
+  - platform: template
+    id: hc_sw_pump_enable
+    name: Circulation Pump Enable
+    icon: mdi:pump
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    on_turn_on:
+      - script.execute: hc_update_gui_state
+    on_turn_off:
+      - script.execute: hc_update_gui_state
+
+  #
+  # Learning Enabled
+  #
+  # Ersetzt den Lang-Druck-Toggle des Original-Tasters.
+  #
+  - platform: template
+    id: hc_sw_learning_enable
+    name: Learning Enabled
+    icon: mdi:school
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    on_turn_on:
+      - script.execute: hc_update_gui_state
+    on_turn_off:
+      - script.execute: hc_update_gui_state
+
+  #
+  # Status LED
+  #
+  # Schaltet die zustandsfarbene RGB-LED des CYD komplett aus, z.B. nachts.
+  #
+  - platform: template
+    id: hc_sw_led_enable
+    name: Status LED
+    icon: mdi:led-on
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    on_turn_on:
+      - script.execute: hc_update_gui_state
+    on_turn_off:
+      - script.execute: hc_update_gui_state
+
+#
+# https://esphome.io/components/number
+#
+number:
+
+  - platform: template
+    id: hc_num_outlet_rise
+    name: Outlet Rise Threshold
+    icon: mdi:thermometer-chevron-up
+    entity_category: config
+    unit_of_measurement: "°C"
+    min_value: 0.5
+    max_value: 3.0
+    step: 0.1
+    initial_value: 1.0
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    id: hc_num_return_rise
+    name: Return Rise Target
+    icon: mdi:thermometer-chevron-up
+    entity_category: config
+    unit_of_measurement: "°C"
+    min_value: 3.0
+    max_value: 15.0
+    step: 0.5
+    initial_value: 5.0
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    id: hc_num_min_return_temp
+    name: Minimum Return Temp
+    icon: mdi:thermometer-low
+    entity_category: config
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 40
+    step: 1
+    initial_value: 30
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    id: hc_num_disinfection_rise
+    name: Disinfection Temp Rise
+    icon: mdi:thermometer-alert
+    entity_category: config
+    unit_of_measurement: "°C"
+    min_value: 8
+    max_value: 20
+    step: 1
+    initial_value: 10
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  - platform: template
+    id: hc_num_pump_flow_rate
+    name: Pump Flow Rate
+    icon: mdi:water-pump
+    entity_category: config
+    unit_of_measurement: "L/min"
+    min_value: 10
+    max_value: 40
+    step: 1
+    initial_value: 20
+    mode: box
+    restore_value: true
+    optimistic: true
+
+  #
+  # ECO Level
+  #
+  # Wichtigster Parameter: Schwelle, ab der ein Lernmatrix-Slot die Pumpe
+  # per Zeitplan startet. 0 = jeder Slot, 255 = nur die stärksten Muster.
+  #
+  - platform: template
+    id: hc_num_eco_level
+    name: ECO Level
+    icon: mdi:leaf
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 5
+    initial_value: 120
+    mode: box
+    restore_value: true
+    optimistic: true
+    on_value:
+      - script.execute: hc_rebuild_matrix_json
+      - script.execute: hc_refresh_matrix_view
+      - script.execute: hc_update_gui_state
+
+  #
+  # Matrix Edit Value
+  #
+  # Für den Matrix-Editor unten - absichtlich nicht restored (README: "nicht restored")
+  #
+  - platform: template
+    id: hc_num_matrix_edit_value
+    name: Matrix Edit Value
+    icon: mdi:pencil
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 5
+    initial_value: 120
+    mode: box
+    optimistic: true
+
+  - platform: template
+    id: hc_num_display_brightness
+    name: Display Brightness
+    icon: mdi:brightness-6
+    entity_category: config
+    min_value: 10
+    max_value: 255
+    step: 5
+    initial_value: 64
+    mode: box
+    restore_value: true
+    optimistic: true
+    set_action:
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda 'return x / 255.0f;'
+          transition_length: 0s
+
+#
+# https://esphome.io/components/select
+#
+# Matrix-Editor - wie im Original nur über Home Assistant/Web-UI bedienbar,
+# nicht auf dem Display. Keiner der vier Selects wird restored (README).
+#
+select:
+
+  - platform: template
+    id: hc_sel_matrix_day
+    name: Matrix Edit Day
+    icon: mdi:calendar-week
+    entity_category: config
+    optimistic: true
+    initial_option: "All"
+    options:
+      - "Mon"
+      - "Tue"
+      - "Wed"
+      - "Thu"
+      - "Fri"
+      - "Sat"
+      - "Sun"
+      - "Mon-Fri"
+      - "Sat-Sun"
+      - "All"
+
+  - platform: template
+    id: hc_sel_matrix_from
+    name: Matrix Edit From
+    icon: mdi:clock-start
+    entity_category: config
+    optimistic: true
+    initial_option: "00:00"
+    options:
+      - "00:00"
+      - "00:30"
+      - "01:00"
+      - "01:30"
+      - "02:00"
+      - "02:30"
+      - "03:00"
+      - "03:30"
+      - "04:00"
+      - "04:30"
+      - "05:00"
+      - "05:30"
+      - "06:00"
+      - "06:30"
+      - "07:00"
+      - "07:30"
+      - "08:00"
+      - "08:30"
+      - "09:00"
+      - "09:30"
+      - "10:00"
+      - "10:30"
+      - "11:00"
+      - "11:30"
+      - "12:00"
+      - "12:30"
+      - "13:00"
+      - "13:30"
+      - "14:00"
+      - "14:30"
+      - "15:00"
+      - "15:30"
+      - "16:00"
+      - "16:30"
+      - "17:00"
+      - "17:30"
+      - "18:00"
+      - "18:30"
+      - "19:00"
+      - "19:30"
+      - "20:00"
+      - "20:30"
+      - "21:00"
+      - "21:30"
+      - "22:00"
+      - "22:30"
+      - "23:00"
+      - "23:30"
+
+  - platform: template
+    id: hc_sel_matrix_to
+    name: Matrix Edit To
+    icon: mdi:clock-end
+    entity_category: config
+    optimistic: true
+    initial_option: "24:00"
+    options:
+      - "00:30"
+      - "01:00"
+      - "01:30"
+      - "02:00"
+      - "02:30"
+      - "03:00"
+      - "03:30"
+      - "04:00"
+      - "04:30"
+      - "05:00"
+      - "05:30"
+      - "06:00"
+      - "06:30"
+      - "07:00"
+      - "07:30"
+      - "08:00"
+      - "08:30"
+      - "09:00"
+      - "09:30"
+      - "10:00"
+      - "10:30"
+      - "11:00"
+      - "11:30"
+      - "12:00"
+      - "12:30"
+      - "13:00"
+      - "13:30"
+      - "14:00"
+      - "14:30"
+      - "15:00"
+      - "15:30"
+      - "16:00"
+      - "16:30"
+      - "17:00"
+      - "17:30"
+      - "18:00"
+      - "18:30"
+      - "19:00"
+      - "19:30"
+      - "20:00"
+      - "20:30"
+      - "21:00"
+      - "21:30"
+      - "22:00"
+      - "22:30"
+      - "23:00"
+      - "23:30"
+      - "24:00"
+
+  - platform: template
+    id: hc_sel_matrix_mode
+    name: Matrix Edit Mode
+    icon: mdi:tune
+    entity_category: config
+    optimistic: true
+    initial_option: "Set"
+    options:
+      - "Set"
+      - "Add"
+      - "Subtract"
+      - "Set to ECO level"
+
+#
+# https://esphome.io/components/button
+#
+button:
+
+  #
+  # Run Circulation Pump
+  #
+  # Ersetzt den kurzen Tastendruck des Originals: startet einen manuellen Lauf,
+  # oder stoppt die Pumpe, falls sie bereits läuft.
+  #
+  - platform: template
+    id: hc_btn_run_pump
+    name: Run Circulation Pump
+    icon: mdi:play-circle
+    on_press:
+      - lambda: |-
+          if (id(hc_pump_running)) {
+            id(hc_stop_pump)->execute();
+          } else {
+            id(hc_try_start_pump)->execute(std::string("Manual Button"), true);
+          }
+
+  - platform: template
+    id: hc_btn_save_matrix
+    name: Save Learning Matrix
+    icon: mdi:content-save
+    entity_category: config
+    on_press:
+      - lambda: 'global_preferences->sync();'
+
+  #
+  # Reset Learning Matrix
+  #
+  # Ersetzt den sehr langen Tastendruck des Originals.
+  #
+  - platform: template
+    id: hc_btn_reset_matrix
+    name: Reset Learning Matrix
+    icon: mdi:restore
+    entity_category: config
+    on_press:
+      - script.execute: hc_reset_matrix
+
+  - platform: template
+    id: hc_btn_matrix_apply
+    name: Matrix Edit Apply
+    icon: mdi:check-bold
+    entity_category: config
+    on_press:
+      - script.execute: hc_apply_matrix_edit
+
+  #
+  # Restart
+  # https://esphome.io/components/button/restart
+  #
+  - platform: restart
+    id: restart_id
+    name: Restart
+    icon: mdi:reload
+    entity_category: config
+
+  #
+  # Safe Mode
+  # https://esphome.io/components/button/safe_mode
+  #
+  - platform: safe_mode
+    id: safemode_id
+    name: Restart (Safe Mode)
+    icon: mdi:reload
+    entity_category: config
+
+  #
+  # Factory Reset
+  # https://esphome.io/components/button/factory_reset
+  #
+  - platform: factory_reset
+    id: factory_reset_id
+    name: Factory Reset
+    icon: mdi:restore-alert
+    entity_category: config
+
+#
+# https://esphome.io/components/text_sensor
+#
+text_sensor:
+
+  #
+  # Pump Status
+  #
+  # "Running: <Trigger>", "Disabled" oder "Standby" - wird von hc_start_pump
+  # und hc_update_gui_state aktuell gehalten.
+  #
+  - platform: template
+    id: hc_ts_pump_status
+    name: Pump Status
+    icon: mdi:information-outline
+    lambda: |-
+      if (!id(hc_sw_pump_enable).state) return {"Disabled"};
+      if (id(hc_pump_running)) return {std::string("Running: ") + id(hc_pump_trigger_reason)};
+      return {"Standby"};
+    update_interval: 2s
+
+  #
+  # System Mode
+  #
+  # "Normal" oder "Vacation Mode" - 24 h ohne bestätigten Wasserzug
+  #
+  - platform: template
+    id: hc_ts_system_mode
+    name: System Mode
+    icon: mdi:home-clock
+    entity_category: diagnostic
+    lambda: |-
+      const bool vacation = (millis() - id(hc_last_draw_ms)) > 86400000UL;
+      return {vacation ? "Vacation Mode" : "Normal"};
+    update_interval: 10s
+
+  #
+  # Learning Matrix JSON
+  #
+  # Volle 7x48-Matrix + ECO-Level. Wird manuell publiziert (hc_rebuild_matrix_json),
+  # kein eigenes update_interval nötig.
+  #
+  - platform: template
+    id: hc_ts_matrix_json
+    name: Learning Matrix JSON
+    icon: mdi:code-json
+    entity_category: diagnostic
+    update_interval: never
+
+  #
+  # Reset Reason
+  # https://esphome.io/components/text_sensor/debug
+  #
+  - platform: debug
+    reset_reason:
+      id: reset_reason_id
+      name: Reset Reason
+      icon: mdi:restart-alert
+      entity_category: diagnostic
+
+  #
+  # ESPHome Version
+  #
+  - platform: version
+    name: ESPHome Version
+    icon: mdi:new-box
+    entity_category: diagnostic
+
+  #
+  # Firmware Version
+  #
+  - platform: template
+    id: hc_ts_firmware
+    name: Firmware Version
+    icon: mdi:new-box
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      return {"$version"};
+
+  #
+  # WiFi Information
+  # https://esphome.io/components/text_sensor/wifi_info
+  #
+  - platform: wifi_info
+    ssid:
+      name: SSID
+      icon: mdi:wifi-star
+      entity_category: diagnostic
+    ip_address:
+      name: IP Address
+      icon: mdi:ip-network-outline
+      entity_category: diagnostic
+
+#
+# https://esphome.io/components/sensor/index
+#
+sensor:
+
+  #
+  # Outlet Temperature
+  # https://esphome.io/components/sensor/dallas_temp
+  #
+  # Treibt die Wasserzug-Erkennung über on_value (1 s Intervall) - unabhängig
+  # von loop()-Stockern durch Display/Touch.
+  #
+  # ACHTUNG: address: nach dem ersten Boot aus dem Log ("Found devices:") ersetzen
+  # - beide DS18B20 teilen sich den Bus an ${PIN_ONEWIRE}.
+  #
+  - platform: dallas_temp
+    one_wire_id: hc_onewire_bus
+    address: 0x0000000000000000
+    id: hc_outlet_temp
+    name: Outlet Temperature
+    icon: mdi:thermometer-chevron-up
+    update_interval: 1s
+    accuracy_decimals: 2
+    on_value:
+      - lambda: 'id(hc_water_draw_eval)->execute(x);'
+      - lvgl.label.update:
+          id: hc_lbl_outlet_val
+          text: !lambda 'return std::isnan(x) ? std::string("--.-°") : str_sprintf("%.1f°", x);'
+
+  #
+  # Return Temperature
+  # https://esphome.io/components/sensor/dallas_temp
+  #
+  - platform: dallas_temp
+    one_wire_id: hc_onewire_bus
+    address: 0x0000000000000001
+    id: hc_return_temp
+    name: Return Temperature
+    icon: mdi:thermometer-chevron-down
+    update_interval: 1s
+    accuracy_decimals: 2
+    on_value:
+      - lvgl.label.update:
+          id: hc_lbl_return_val
+          text: !lambda 'return std::isnan(x) ? std::string("--.-°") : str_sprintf("%.1f°", x);'
+
+  #
+  # Last Cycle Energy
+  #
+  - platform: template
+    id: hc_sensor_last_energy
+    name: Last Cycle Energy
+    icon: mdi:lightning-bolt
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    lambda: |-
+      return id(hc_g_last_energy_kwh);
+
+  #
+  # Last Cycle Duration
+  #
+  - platform: template
+    id: hc_sensor_last_duration
+    name: Last Cycle Duration
+    icon: mdi:timer-outline
+    unit_of_measurement: "s"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: |-
+      return id(hc_g_last_duration_s);
+
+  #
+  # Uptime
+  # https://esphome.io/components/sensor/uptime
+  #
+  - platform: uptime
+    name: Uptime
+    icon: mdi:timer-outline
+    type: seconds
+    entity_category: diagnostic
+
+  #
+  # WiFi Signal in dBm
+  # https://esphome.io/components/sensor/wifi_signal
+  #
+  - platform: wifi_signal
+    id: hc_sensor_wifi_db
+    name: WiFi Signal (dBm)
+    icon: mdi:wifi
+    unit_of_measurement: "dBm"
+    entity_category: diagnostic
+    update_interval: 60s
+
+  #
+  # WiFi Signal in %
+  #
+  - platform: copy
+    id: hc_sensor_wifi_percent
+    name: WiFi Signal (%)
+    icon: mdi:wifi
+    source_id: hc_sensor_wifi_db
+    unit_of_measurement: "%"
+    entity_category: diagnostic
+    device_class: ""
+    filters:
+      - lambda: |-
+          return min(max(2 * (x + 100.0), 0.0), 100.0);
+
+#
+# https://esphome.io/components/display
+#
+# Gleiches Panel-Preset wie ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+#
+display:
+  - platform: mipi_spi
+    id: panel
+    model: ESP32-2432S028-7789
+    spi_id: spi_bus
+    cs_pin:
+      number: ${PIN_DISPLAY_CS}
+      ignore_strapping_warning: true
+    dc_pin:
+      number: ${PIN_DISPLAY_DC}
+      ignore_strapping_warning: true
+    data_rate: 80MHz
+    color_order: BGR
+    invert_colors: false
+    auto_clear_enabled: false
+    update_interval: never
+    dimensions:
+      width: 320
+      height: 240
+    transform:
+      swap_xy: true
+      mirror_x: true
+      mirror_y: false
+
+#
+# https://esphome.io/components/lvgl
+#
+# Zwei Seiten: Hauptseite (Temperaturen, Status, Bedienung) und die
+# Lernmatrix-Tagesansicht (Matrix-Editor bleibt - wie im Original - HA/Web-only).
+#
+lvgl:
+  pages:
+
+    #
+    # Hauptseite
+    #
+    - id: hc_page_main
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - obj:
+            id: hc_top_strip
+            x: 0
+            y: 0
+            width: 320
+            height: 5
+            bg_color: 0x4FA3E3
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - label:
+            x: 10
+            y: 12
+            text: "Smart"
+            text_font: hc_f20
+            text_color: 0xFFB340
+        - label:
+            x: 62
+            y: 12
+            text: "Circ"
+            text_font: hc_f20
+            text_color: 0xF5F6FA
+        - label:
+            id: hc_lbl_enabled_badge
+            x: 215
+            y: 16
+            width: 95
+            text_align: RIGHT
+            text: "ENABLED"
+            text_font: hc_f13
+            text_color: 0x4FA3E3
+        - label:
+            x: 15
+            y: 44
+            text: "OUTLET"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_outlet_val
+            x: 15
+            y: 58
+            width: 140
+            text: "--.-°"
+            text_font: hc_f_temp
+            text_color: 0xF5F6FA
+        - label:
+            x: 170
+            y: 44
+            text: "RETURN"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_return_val
+            x: 170
+            y: 58
+            width: 140
+            text: "--.-°"
+            text_font: hc_f_temp
+            text_color: 0xF5F6FA
+        - label:
+            id: hc_lbl_status
+            x: 0
+            y: 112
+            width: 320
+            text_align: CENTER
+            text: "Standby"
+            text_font: hc_f16
+            text_color: 0x4FA3E3
+        - label:
+            id: hc_lbl_eco
+            x: 0
+            y: 136
+            width: 320
+            text_align: CENTER
+            text: "ECO 120"
+            text_font: hc_f13
+            text_color: 0x4FA3E3
+        - label:
+            id: hc_lbl_wifi
+            x: 10
+            y: 156
+            width: 150
+            text: ""
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_vacation
+            x: 130
+            y: 156
+            width: 180
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xFFB340
+        - button:
+            x: 5
+            y: 196
+            width: 75
+            height: 36
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "START"
+                  text_font: hc_f11
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - button.press: hc_btn_run_pump
+        - button:
+            x: 85
+            y: 196
+            width: 75
+            height: 36
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "PUMP"
+                  text_font: hc_f11
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_pump_enable
+        - button:
+            x: 165
+            y: 196
+            width: 75
+            height: 36
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "LEARN"
+                  text_font: hc_f11
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_learning_enable
+        - button:
+            x: 245
+            y: 196
+            width: 70
+            height: 36
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "MATRIX"
+                  text_font: hc_f11
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - script.execute: hc_refresh_matrix_view
+              - lvgl.page.show:
+                  id: hc_page_matrix
+                  animation: OVER_LEFT
+                  time: 200ms
+
+    #
+    # Lernmatrix-Tagesansicht (nur Anzeige, Editieren läuft über HA/Web-UI)
+    #
+    - id: hc_page_matrix
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        # Ganzflächiger, unsichtbarer Tipp-Button: zurück zur Hauptseite.
+        # Muss zuerst in der Liste stehen, damit die drei echten Buttons
+        # darunter weiterhin ihre eigenen kurzen Taps bekommen.
+        - button:
+            x: 0
+            y: 0
+            width: 320
+            height: 240
+            bg_opa: 0%
+            shadow_width: 0
+            on_short_click:
+              - lvgl.page.show: hc_page_main
+        - label:
+            id: hc_lbl_matrix_day
+            x: 0
+            y: 6
+            width: 320
+            text_align: CENTER
+            text: "Learning Matrix"
+            text_font: hc_f16
+            text_color: 0xF5F6FA
+        - label:
+            x: 15
+            y: 32
+            text: "0"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 84
+            y: 32
+            text: "6"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 155
+            y: 32
+            text: "12"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 227
+            y: 32
+            text: "18"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 296
+            y: 32
+            text: "24"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - obj:
+            id: hc_seg_00
+            x: 15
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_01
+            x: 27
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_02
+            x: 39
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_03
+            x: 51
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_04
+            x: 63
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_05
+            x: 75
+            y: 54
+            width: 13
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_06
+            x: 88
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_07
+            x: 100
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_08
+            x: 112
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_09
+            x: 124
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_10
+            x: 136
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_11
+            x: 148
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_12
+            x: 160
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_13
+            x: 172
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_14
+            x: 184
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_15
+            x: 196
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_16
+            x: 208
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_17
+            x: 220
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_18
+            x: 232
+            y: 54
+            width: 13
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_19
+            x: 245
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_20
+            x: 257
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_21
+            x: 269
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_22
+            x: 281
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_23
+            x: 293
+            y: 54
+            width: 12
+            height: 90
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - label:
+            id: hc_lbl_matrix_eco
+            x: 0
+            y: 152
+            width: 320
+            text_align: CENTER
+            text: "ECO 120"
+            text_font: hc_f13
+            text_color: 0x4FA3E3
+        - button:
+            x: 10
+            y: 180
+            width: 60
+            height: 50
+            radius: 8
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "<"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lambda: |-
+                  id(hc_matrix_view_day) = (id(hc_matrix_view_day) + 6) % 7;
+              - script.execute: hc_refresh_matrix_view
+        - button:
+            x: 80
+            y: 180
+            width: 160
+            height: 50
+            radius: 8
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "BACK"
+                  text_font: hc_f13
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lvgl.page.show: hc_page_main
+        - button:
+            x: 250
+            y: 180
+            width: 60
+            height: 50
+            radius: 8
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: ">"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lambda: |-
+                  id(hc_matrix_view_day) = (id(hc_matrix_view_day) + 1) % 7;
+              - script.execute: hc_refresh_matrix_view
