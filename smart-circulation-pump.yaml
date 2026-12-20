@@ -6,9 +6,9 @@
 # Selbstlernende Steuerung der Warmwasser-Zirkulationspumpe, komplett in
 # nativem ESPHome-YAML (globals/script/lambda).
 #
-# Hardware: CYD (Sunton ESP32-2432S024R, 2.4", ILI9341 + XPT2046-Touch), wie
-# ../CYD-Alarm-Clock/cyd-alarm-clock.yaml. Display/Touch/RGB-LED werden genutzt,
-# der onboard-Lautsprecher und der LDR nicht (keine Audio-/Auto-Dimm-Funktion).
+# Hardware: CYD (Sunton ESP32-2432S024R, 2.4", ILI9341 + XPT2046-Touch).
+# Display/Touch/RGB-LED werden genutzt, der onboard-Lautsprecher und der LDR
+# nicht (keine Audio-/Auto-Dimm-Funktion).
 #
 # Sensorik: zwei DS18B20 (Outlet, Return) an einem gemeinsamen 1-Wire-Bus
 # (GPIO21), per Adresse unterschieden - die CYD-Erweiterungsbuchse stellt neben
@@ -48,7 +48,7 @@ substitutions:
   area: Keller
 
   #
-  # GPIOs - CYD (Sunton ESP32-2432S024R), siehe ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+  # GPIOs - CYD (Sunton ESP32-2432S024R)
   #
   PIN_BACKLIGHT: GPIO27
   PIN_LED_RED: GPIO4
@@ -81,11 +81,12 @@ substitutions:
   THERMAL_STAGNATION_COOLDOWN: "1800"      # s
 
   #
-  # Fonts - gleiche Quellen wie ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+  # Fonts
   #
   glyphs: " !%()+,-./0123456789:<>?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜäöüß°·#$&'*;=@_|"
-  font_text: "gfonts://Barlow@500"
-  font_digits: "gfonts://Barlow Condensed@600"
+  font_text: "fonts/Barlow-Medium.ttf"
+  font_digits: "fonts/BarlowCondensed-SemiBold.ttf"
+  font_icons: "fonts/materialdesignicons-webfont.ttf"
 
 #
 # https://esphome.io/components/esphome
@@ -96,6 +97,12 @@ esphome:
   comment: "${comment}"
   area: "${area}"
   min_version: 2026.11.0
+  # Die lvgl:-Seiten nutzen YAML-Anker/Merge-Keys (&name / <<: *name), um
+  # wiederkehrende Bausteine (Kopfzeile, Zeilen-Stil) nicht auf jeder Seite zu
+  # wiederholen. Explizite Felder überschreiben dabei den Anker korrekt (von
+  # Reihenfolge unabhängig) - die sonst lautstarke Warnung, dass der
+  # überschriebene Anker-Wert verworfen wurde, ist hier erwartet und gewollt.
+  merge_warnings: false
 
   project:
     name: "${author_name}.${project_name}"
@@ -105,9 +112,13 @@ esphome:
     - priority: -100
       then:
         - component.update: hc_ts_firmware
+        - component.update: hc_ts_author
+        - component.update: hc_ts_build
         - script.execute: hc_rebuild_matrix_json
         - script.execute: hc_refresh_matrix_view
         - script.execute: hc_update_gui_state
+        - script.execute: hc_refresh_info_view
+        - script.execute: hc_refresh_settings_view
 
 #
 # https://esphome.io/components/esp32
@@ -145,6 +156,10 @@ wifi:
   ap:
     ssid: "${project_name}"
     password: !secret wifi_ap_password
+  on_connect:
+    - script.execute: hc_update_gui_state
+  on_disconnect:
+    - script.execute: hc_update_gui_state
 
 #
 # https://esphome.io/components/captive_portal
@@ -160,6 +175,51 @@ ota:
   #
   - platform: esphome
     encryption: # reuses the api: encryption key
+    # Fortschrittsbalken auf dem Display während eines OTA-Updates. Das Update
+    # blockiert den Hauptthread, deshalb zeichnet jeder Schritt sofort neu.
+    on_begin:
+      # Sperrt das Standby-Intervall für die Dauer des Updates (siehe
+      # globals: hc_ota_active) - robuster als nur einen Zeitstempel
+      # hochzuziehen, der zwischen den Hooks veralten kann.
+      - lambda: |-
+          id(hc_ota_active) = true;
+          // Direkt auf den PWM-Output schreiben statt light.turn_on: zu nutzen.
+          // Die Light-Komponente wendet einen neuen Soll-Wert erst in ihrem
+          // eigenen loop() an - der läuft während des blockierenden OTA-
+          // Transfers aber nicht mehr, das Backlight bliebe sonst dunkel.
+          id(backlight_pwm).set_level(id(hc_num_display_brightness).state / 255.0f);
+      - lvgl.bar.update:
+          id: hc_ota_bar
+          value: 0
+      - lvgl.label.update:
+          id: hc_lbl_ota_percent
+          text: "0%"
+      - lvgl.page.show: hc_page_ota
+      - lambda: 'lv_refr_now(nullptr);'
+    on_progress:
+      - lvgl.bar.update:
+          id: hc_ota_bar
+          value: !lambda 'return (int) x;'
+      - lvgl.label.update:
+          id: hc_lbl_ota_percent
+          text: !lambda 'return str_sprintf("%.0f%%", x);'
+      - lambda: 'lv_refr_now(nullptr);'
+    on_end:
+      - lambda: 'id(hc_ota_active) = false;'
+      - lvgl.bar.update:
+          id: hc_ota_bar
+          value: 100
+      - lvgl.label.update:
+          id: hc_lbl_ota_percent
+          text: "100%"
+      - lvgl.label.update:
+          id: hc_lbl_ota_hint
+          text: "Done - restarting ..."
+      - lambda: 'lv_refr_now(nullptr);'
+    on_error:
+      - lambda: 'id(hc_ota_active) = false;'
+      - lvgl.page.show: hc_page_main
+      - script.execute: hc_update_gui_state
 
 #
 # https://esphome.io/components/api
@@ -288,8 +348,20 @@ touchscreen:
     y_max: 3790
   transform:
     swap_xy: false
-    mirror_x: false
-    mirror_y: false
+    mirror_x: true
+    mirror_y: true
+  # Jede Berührung merkt sich den Zeitpunkt (für den 30s-Standby-Timeout, siehe
+  # interval: weiter unten) und weckt das Display wieder auf, falls es dunkel ist.
+  on_touch:
+    - lambda: 'id(hc_last_touch_ms) = millis();'
+    - if:
+        condition:
+          light.is_off: backlight
+        then:
+          - light.turn_on:
+              id: backlight
+              brightness: !lambda 'return id(hc_num_display_brightness).state / 255.0f;'
+              transition_length: 200ms
 
 #
 # https://esphome.io/components/font
@@ -320,6 +392,13 @@ font:
     size: 11
     bpp: 4
     glyphs: "${glyphs}"
+  # Zahnrad (Settings), Pfeil links/rechts (Seitenwechsel), Speichern,
+  # Zurücksetzen, Schließen (zurück zur Hauptseite)
+  - file: "${font_icons}"
+    id: hc_f_icon
+    size: 22
+    bpp: 4
+    glyphs: ["\U000F0493", "\U000F0141", "\U000F0142", "\U000F0193", "\U000F099B", "\U000F0156"]
 
 #
 # https://esphome.io/components/globals
@@ -422,6 +501,21 @@ globals:
     restore_value: false
     initial_value: '-1'
 
+  # Zirk50/Zirk20-Taktbetrieb (siehe select hc_sel_pump_mode): Slot, für den
+  # gerade getaktet wird (-1 = kein aktiver Zyklus), aktuelle Phase und deren Start
+  - id: hc_zirk_slot_key
+    type: int32_t
+    restore_value: false
+    initial_value: '-1'
+  - id: hc_zirk_phase_on
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: hc_zirk_phase_start_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
   # Pumpen-Laufzustand
   - id: hc_pump_running
     type: bool
@@ -451,12 +545,19 @@ globals:
     restore_value: false
     initial_value: '0'
 
-  # Welcher Wochentag (0=Mo...6=So) gerade in der Lernmatrix-Tagesansicht
-  # auf dem Display angezeigt wird
-  - id: hc_matrix_view_day
-    type: int
+
+  # Zeitpunkt der letzten Bildschirmberührung, für den 30s-Standby-Timeout
+  - id: hc_last_touch_ms
+    type: uint32_t
     restore_value: false
     initial_value: '0'
+
+  # Sperrt das Standby-Intervall komplett während eines laufenden OTA-Updates
+  # (robuster als nur den Berührungs-Zeitstempel hochzuziehen, siehe ota: unten)
+  - id: hc_ota_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
 
 #
 # https://esphome.io/components/script
@@ -702,43 +803,45 @@ script:
       - lambda: 'global_preferences->sync();'
 
   #
-  # Aktualisiert die 24 Stunden-Segmente der Lernmatrix-Tagesansicht auf dem
-  # Display für den aktuell gewählten Wochentag (hc_matrix_view_day). Zeigt je
-  # Stunde den höheren der beiden darunterliegenden Halbstunden-Werte - auf dem
-  # 2,4"-Display sind 48 einzelne Balken zu schmal zum Ablesen, die Logik und
-  # das JSON rechnen weiterhin mit der vollen 48-Slot-Auflösung.
+  # Aktualisiert alle 7x24 Stunden-Segmente der Lernmatrix (alle Wochentage auf
+  # einmal). Zeigt je Stunde den höheren der beiden darunterliegenden
+  # Halbstunden-Werte - auf dem 2,4"-Display sind 48 einzelne Spalten pro Tag
+  # zu schmal zum Ablesen, die Logik und das JSON rechnen weiterhin mit der
+  # vollen 48-Slot-Auflösung.
   #
   - id: hc_refresh_matrix_view
     mode: restart
     then:
       - lambda: |-
           static const uint32_t palette[5] = {0x2A2E38, 0x3B6FA8, 0x3BA85C, 0xD98A2D, 0xD94D4D};
-          lv_obj_t *segs[24] = {
-            id(hc_seg_00), id(hc_seg_01), id(hc_seg_02), id(hc_seg_03), id(hc_seg_04), id(hc_seg_05),
-            id(hc_seg_06), id(hc_seg_07), id(hc_seg_08), id(hc_seg_09), id(hc_seg_10), id(hc_seg_11),
-            id(hc_seg_12), id(hc_seg_13), id(hc_seg_14), id(hc_seg_15), id(hc_seg_16), id(hc_seg_17),
-            id(hc_seg_18), id(hc_seg_19), id(hc_seg_20), id(hc_seg_21), id(hc_seg_22), id(hc_seg_23),
+          lv_obj_t *segs[7][24] = {
+            {id(hc_seg_0_00), id(hc_seg_0_01), id(hc_seg_0_02), id(hc_seg_0_03), id(hc_seg_0_04), id(hc_seg_0_05), id(hc_seg_0_06), id(hc_seg_0_07), id(hc_seg_0_08), id(hc_seg_0_09), id(hc_seg_0_10), id(hc_seg_0_11), id(hc_seg_0_12), id(hc_seg_0_13), id(hc_seg_0_14), id(hc_seg_0_15), id(hc_seg_0_16), id(hc_seg_0_17), id(hc_seg_0_18), id(hc_seg_0_19), id(hc_seg_0_20), id(hc_seg_0_21), id(hc_seg_0_22), id(hc_seg_0_23)},
+            {id(hc_seg_1_00), id(hc_seg_1_01), id(hc_seg_1_02), id(hc_seg_1_03), id(hc_seg_1_04), id(hc_seg_1_05), id(hc_seg_1_06), id(hc_seg_1_07), id(hc_seg_1_08), id(hc_seg_1_09), id(hc_seg_1_10), id(hc_seg_1_11), id(hc_seg_1_12), id(hc_seg_1_13), id(hc_seg_1_14), id(hc_seg_1_15), id(hc_seg_1_16), id(hc_seg_1_17), id(hc_seg_1_18), id(hc_seg_1_19), id(hc_seg_1_20), id(hc_seg_1_21), id(hc_seg_1_22), id(hc_seg_1_23)},
+            {id(hc_seg_2_00), id(hc_seg_2_01), id(hc_seg_2_02), id(hc_seg_2_03), id(hc_seg_2_04), id(hc_seg_2_05), id(hc_seg_2_06), id(hc_seg_2_07), id(hc_seg_2_08), id(hc_seg_2_09), id(hc_seg_2_10), id(hc_seg_2_11), id(hc_seg_2_12), id(hc_seg_2_13), id(hc_seg_2_14), id(hc_seg_2_15), id(hc_seg_2_16), id(hc_seg_2_17), id(hc_seg_2_18), id(hc_seg_2_19), id(hc_seg_2_20), id(hc_seg_2_21), id(hc_seg_2_22), id(hc_seg_2_23)},
+            {id(hc_seg_3_00), id(hc_seg_3_01), id(hc_seg_3_02), id(hc_seg_3_03), id(hc_seg_3_04), id(hc_seg_3_05), id(hc_seg_3_06), id(hc_seg_3_07), id(hc_seg_3_08), id(hc_seg_3_09), id(hc_seg_3_10), id(hc_seg_3_11), id(hc_seg_3_12), id(hc_seg_3_13), id(hc_seg_3_14), id(hc_seg_3_15), id(hc_seg_3_16), id(hc_seg_3_17), id(hc_seg_3_18), id(hc_seg_3_19), id(hc_seg_3_20), id(hc_seg_3_21), id(hc_seg_3_22), id(hc_seg_3_23)},
+            {id(hc_seg_4_00), id(hc_seg_4_01), id(hc_seg_4_02), id(hc_seg_4_03), id(hc_seg_4_04), id(hc_seg_4_05), id(hc_seg_4_06), id(hc_seg_4_07), id(hc_seg_4_08), id(hc_seg_4_09), id(hc_seg_4_10), id(hc_seg_4_11), id(hc_seg_4_12), id(hc_seg_4_13), id(hc_seg_4_14), id(hc_seg_4_15), id(hc_seg_4_16), id(hc_seg_4_17), id(hc_seg_4_18), id(hc_seg_4_19), id(hc_seg_4_20), id(hc_seg_4_21), id(hc_seg_4_22), id(hc_seg_4_23)},
+            {id(hc_seg_5_00), id(hc_seg_5_01), id(hc_seg_5_02), id(hc_seg_5_03), id(hc_seg_5_04), id(hc_seg_5_05), id(hc_seg_5_06), id(hc_seg_5_07), id(hc_seg_5_08), id(hc_seg_5_09), id(hc_seg_5_10), id(hc_seg_5_11), id(hc_seg_5_12), id(hc_seg_5_13), id(hc_seg_5_14), id(hc_seg_5_15), id(hc_seg_5_16), id(hc_seg_5_17), id(hc_seg_5_18), id(hc_seg_5_19), id(hc_seg_5_20), id(hc_seg_5_21), id(hc_seg_5_22), id(hc_seg_5_23)},
+            {id(hc_seg_6_00), id(hc_seg_6_01), id(hc_seg_6_02), id(hc_seg_6_03), id(hc_seg_6_04), id(hc_seg_6_05), id(hc_seg_6_06), id(hc_seg_6_07), id(hc_seg_6_08), id(hc_seg_6_09), id(hc_seg_6_10), id(hc_seg_6_11), id(hc_seg_6_12), id(hc_seg_6_13), id(hc_seg_6_14), id(hc_seg_6_15), id(hc_seg_6_16), id(hc_seg_6_17), id(hc_seg_6_18), id(hc_seg_6_19), id(hc_seg_6_20), id(hc_seg_6_21), id(hc_seg_6_22), id(hc_seg_6_23)},
           };
-          const int row = id(hc_matrix_view_day);
           const uint8_t eco = (uint8_t) id(hc_num_eco_level).state;
-          for (int h = 0; h < 24; h++) {
-            const uint8_t v0 = id(hc_matrix)[row * 48 + h * 2];
-            const uint8_t v1 = id(hc_matrix)[row * 48 + h * 2 + 1];
-            const uint8_t v = std::max(v0, v1);
-            uint32_t c;
-            if (v == 0) c = palette[0];
-            else if (v < 50) c = palette[1];
-            else if (v < 120) c = palette[2];
-            else if (v < 190) c = palette[3];
-            else c = palette[4];
-            if (v >= eco) c = 0xE0C840;
-            lv_obj_set_style_bg_color(segs[h], lv_color_hex(c), LV_PART_MAIN);
+          for (int d = 0; d < 7; d++) {
+            for (int h = 0; h < 24; h++) {
+              const uint8_t v0 = id(hc_matrix)[d * 48 + h * 2];
+              const uint8_t v1 = id(hc_matrix)[d * 48 + h * 2 + 1];
+              const uint8_t v = std::max(v0, v1);
+              uint32_t c;
+              if (v == 0) c = palette[0];
+              else if (v < 50) c = palette[1];
+              else if (v < 120) c = palette[2];
+              else if (v < 190) c = palette[3];
+              else c = palette[4];
+              if (v >= eco) c = 0xE0C840;
+              lv_obj_set_style_bg_color(segs[d][h], lv_color_hex(c), LV_PART_MAIN);
+            }
           }
       - lvgl.label.update:
-          id: hc_lbl_matrix_day
-          text: !lambda |-
-            static const char *names[7] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
-            return std::string("Learning Matrix - ") + names[id(hc_matrix_view_day)];
+          id: hc_lbl_matrix_eco
+          text: !lambda 'return std::string("ECO ") + std::to_string((int) id(hc_num_eco_level).state);'
 
   #
   # Aktualisiert Hauptseite (Status, ENABLED-Badge, ECO, WiFi, Vacation) und die RGB-LED
@@ -771,7 +874,10 @@ script:
           text: !lambda 'return std::string("ECO ") + std::to_string((int) id(hc_num_eco_level).state);'
       - lvgl.label.update:
           id: hc_lbl_wifi
-          text: !lambda 'return str_sprintf("WiFi %.0f dBm", id(hc_sensor_wifi_db).state);'
+          text: !lambda |-
+            if (!id(hc_sw_wifi_enable).state) return std::string("WiFi off");
+            if (!id(wifi_id).is_connected()) return std::string("WiFi: connecting ...");
+            return str_sprintf("WiFi %.0f%%", id(hc_sensor_wifi_percent).state);
       - lvgl.label.update:
           id: hc_lbl_vacation
           text: !lambda |-
@@ -799,6 +905,98 @@ script:
                   if (!id(hc_sw_pump_enable).state) return 0.35f;
                   if (id(hc_pump_running)) return (id(hc_pump_trigger_reason) == "Disinfection") ? 0.98f : 0.25f;
                   return 0.89f;
+
+  #
+  # Aktualisiert alle Wert-/Zustands-Labels der beiden Settings-Seiten.
+  # Wird von den on_value/on_turn_on/on_turn_off-Hooks der betroffenen
+  # Switches/Numbers aufgerufen, egal ob die Änderung von HA, Web-UI oder den
+  # +/--Tasten auf dem Display kam.
+  #
+  - id: hc_refresh_settings_view
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: hc_lbl_set_pump_val
+          text: !lambda 'return id(hc_sw_pump_enable).state ? std::string("ON") : std::string("OFF");'
+      - lvgl.label.update:
+          id: hc_lbl_set_learn_val
+          text: !lambda 'return id(hc_sw_learning_enable).state ? std::string("ON") : std::string("OFF");'
+      - lvgl.label.update:
+          id: hc_lbl_set_led_val
+          text: !lambda 'return id(hc_sw_led_enable).state ? std::string("ON") : std::string("OFF");'
+      - lvgl.label.update:
+          id: hc_lbl_set_wifi_val
+          text: !lambda 'return id(hc_sw_wifi_enable).state ? std::string("ON") : std::string("OFF");'
+      - lvgl.label.update:
+          id: hc_lbl_set_eco_val
+          text: !lambda 'return std::to_string((int) id(hc_num_eco_level).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_bright_val
+          text: !lambda 'return std::to_string((int) id(hc_num_display_brightness).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_outlet_rise_val
+          text: !lambda 'return str_sprintf("%.1f", id(hc_num_outlet_rise).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_return_rise_val
+          text: !lambda 'return str_sprintf("%.1f", id(hc_num_return_rise).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_min_return_val
+          text: !lambda 'return std::to_string((int) id(hc_num_min_return_temp).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_disinfect_val
+          text: !lambda 'return std::to_string((int) id(hc_num_disinfection_rise).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_flow_val
+          text: !lambda 'return std::to_string((int) id(hc_num_pump_flow_rate).state);'
+      - lvgl.label.update:
+          id: hc_lbl_set_pumpmode_val
+          text: !lambda 'return id(hc_sel_pump_mode).current_option().str();'
+      - lvgl.label.update:
+          id: hc_lbl_set_timeout_val
+          text: !lambda 'return std::to_string((int) id(hc_num_display_timeout).state);'
+
+  #
+  # Aktualisiert die Werte der Info-Seite. Reine Anzeige, kein Timeout-kritischer
+  # Pfad - wird vom 1s-Hauptintervall mitgezogen, damit Uptime/Speicher aktuell
+  # bleiben, solange die Seite offen ist.
+  #
+  - id: hc_refresh_info_view
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: hc_lbl_info_firmware
+          text: !lambda 'return id(hc_ts_firmware).state;'
+      - lvgl.label.update:
+          id: hc_lbl_info_author
+          text: !lambda 'return id(hc_ts_author).state;'
+      - lvgl.label.update:
+          id: hc_lbl_info_build
+          text: !lambda 'return id(hc_ts_build).state;'
+      - lvgl.label.update:
+          id: hc_lbl_info_esphome
+          # Der volle Textsensor-Wert (hc_ts_esphome_version) enthält Config-Hash
+          # und Build-Zeitstempel und ist viel zu lang für die Spalte - hier
+          # reicht die reine Versionsnummer.
+          text: !lambda 'return std::string(ESPHOME_VERSION);'
+      - lvgl.label.update:
+          id: hc_lbl_info_ssid
+          text: !lambda 'return id(hc_sw_wifi_enable).state ? id(hc_ts_ssid).state : std::string("-");'
+      - lvgl.label.update:
+          id: hc_lbl_info_ip
+          text: !lambda 'return id(hc_sw_wifi_enable).state ? id(hc_ts_ip).state : std::string("-");'
+      - lvgl.label.update:
+          id: hc_lbl_info_signal
+          text: !lambda |-
+            if (!id(hc_sw_wifi_enable).state) return std::string("-");
+            return str_sprintf("%.0f dBm", id(hc_sensor_wifi_db).state);
+      - lvgl.label.update:
+          id: hc_lbl_info_mac
+          text: !lambda 'return id(hc_ts_mac).state;'
+      - lvgl.label.update:
+          id: hc_lbl_info_uptime
+          text: !lambda |-
+            const uint32_t s = (uint32_t) id(hc_sensor_uptime).state;
+            return str_sprintf("%ud %uh %um", (unsigned) (s / 86400), (unsigned) ((s % 86400) / 3600), (unsigned) ((s % 3600) / 60));
 
 #
 # https://esphome.io/components/interval
@@ -867,15 +1065,66 @@ interval:
             }
           }
 
-          // --- Zeitplan: Slot >= ECO-Level, höchstens einmal pro Slot ---
-          if (!vacation && time_valid && !id(hc_pump_running)) {
+          // --- Zeitplan: Slot >= ECO-Level ---
+          // Zirk100 (Standard): wie bisher ein temperaturgeführter Lauf pro Slot.
+          // Zirk50/Zirk20: Taktbetrieb (5/5 bzw. 2/8 Minuten) für die gesamte
+          // Dauer des Slots statt eines Stopps per Rücklauf-Temperatur - Wolf
+          // CHA-7-Nomenklatur, nur auf den Scheduled-Trigger angewendet.
+          if (time_valid) {
             const auto t = id(sntp_time).now();
             const int row = (t.day_of_week + 5) % 7;
             const int slot = t.hour * 2 + (t.minute >= 30 ? 1 : 0);
             const int32_t key = (int32_t) t.day_of_year * 48 + slot;
-            if (key != id(hc_last_scheduled_key) && id(hc_matrix)[row * 48 + slot] >= (uint8_t) id(hc_num_eco_level).state) {
-              id(hc_last_scheduled_key) = key;
-              id(hc_try_start_pump)->execute(std::string("Scheduled"), true);
+            const bool slot_active = !vacation && id(hc_matrix)[row * 48 + slot] >= (uint8_t) id(hc_num_eco_level).state;
+            const std::string pump_mode = id(hc_sel_pump_mode).current_option().str();
+
+            if (pump_mode == "Zirk100") {
+              if (slot_active && !id(hc_pump_running) && key != id(hc_last_scheduled_key)) {
+                id(hc_last_scheduled_key) = key;
+                id(hc_try_start_pump)->execute(std::string("Scheduled"), true);
+              }
+              if (id(hc_zirk_slot_key) != -1) {
+                id(hc_zirk_slot_key) = -1;
+                if (id(hc_pump_running) && id(hc_pump_trigger_reason) == "Scheduled") {
+                  id(hc_stop_pump)->execute();
+                }
+              }
+            } else {
+              const uint32_t on_ms = (pump_mode == "Zirk50") ? 300000UL : 120000UL;
+              const uint32_t off_ms = (pump_mode == "Zirk50") ? 300000UL : 480000UL;
+
+              if (!slot_active) {
+                if (id(hc_zirk_slot_key) != -1) {
+                  id(hc_zirk_slot_key) = -1;
+                  if (id(hc_pump_running) && id(hc_pump_trigger_reason) == "Scheduled") {
+                    id(hc_stop_pump)->execute();
+                  }
+                }
+              } else if (key != id(hc_zirk_slot_key)) {
+                if (!id(hc_pump_running) && id(hc_sw_pump_enable).state &&
+                    id(hc_return_temp).state < id(hc_num_min_return_temp).state) {
+                  id(hc_zirk_slot_key) = key;
+                  id(hc_zirk_phase_on) = true;
+                  id(hc_zirk_phase_start_ms) = now;
+                  id(hc_start_pump)->execute(std::string("Scheduled"));
+                }
+              } else {
+                const uint32_t phase_elapsed = now - id(hc_zirk_phase_start_ms);
+                // Enable-Switch wird bei jedem Phasenwechsel neu geprüft: ein
+                // laufender Takt stoppt sofort, ein pausierter wird nicht
+                // fortgesetzt, solange die Pumpe deaktiviert ist.
+                if (id(hc_zirk_phase_on) && id(hc_pump_running) &&
+                    (phase_elapsed >= on_ms || !id(hc_sw_pump_enable).state)) {
+                  id(hc_stop_pump)->execute();
+                  id(hc_zirk_phase_on) = false;
+                  id(hc_zirk_phase_start_ms) = now;
+                } else if (!id(hc_zirk_phase_on) && !id(hc_pump_running) && phase_elapsed >= off_ms &&
+                           id(hc_sw_pump_enable).state) {
+                  id(hc_zirk_phase_on) = true;
+                  id(hc_zirk_phase_start_ms) = now;
+                  id(hc_start_pump)->execute(std::string("Scheduled"));
+                }
+              }
             }
           }
 
@@ -922,11 +1171,34 @@ interval:
             }
           }
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_info_view
 
   # Sicherheitsnetz, falls die ECO-Level-/Edit-/Decay-getriebenen Updates etwas verpassen
   - interval: 5min
     then:
       - script.execute: hc_rebuild_matrix_json
+
+  # Standby: Display nach 30 s ohne Berührung abdunkeln (siehe touchscreen:
+  # on_touch oben für das Aufwecken) und von Matrix-/Settings-Seiten zurück
+  # zur Hauptseite wechseln
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: 'return !id(hc_ota_active) && (millis() - id(hc_last_touch_ms)) > (uint32_t) (id(hc_num_display_timeout).state * 1000);'
+              - light.is_on: backlight
+          then:
+            - light.turn_off:
+                id: backlight
+                transition_length: 500ms
+      - if:
+          condition:
+            and:
+              - lambda: 'return !id(hc_ota_active) && (millis() - id(hc_last_touch_ms)) > (uint32_t) (id(hc_num_display_timeout).state * 1000);'
+              - lambda: 'return !id(hc_page_main)->is_showing();'
+          then:
+            - lvgl.page.show: hc_page_main
 
 #
 # https://esphome.io/components/switch
@@ -954,8 +1226,10 @@ switch:
     optimistic: true
     on_turn_on:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
     on_turn_off:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
 
   #
   # Learning Enabled
@@ -971,8 +1245,10 @@ switch:
     optimistic: true
     on_turn_on:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
     on_turn_off:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
 
   #
   # Status LED
@@ -988,8 +1264,30 @@ switch:
     optimistic: true
     on_turn_on:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
     on_turn_off:
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
+
+  #
+  # WiFi Enable
+  #
+  # Schaltet die WLAN-Funkverbindung komplett aus (z.B. API/Web-UI nicht mehr
+  # erreichbar) - das Gerät bleibt am Touchscreen voll bedienbar.
+  #
+  - platform: template
+    id: hc_sw_wifi_enable
+    name: WiFi Enable
+    icon: mdi:wifi
+    entity_category: config
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    on_turn_on:
+      - wifi.enable:
+      - script.execute: hc_refresh_settings_view
+    on_turn_off:
+      - wifi.disable:
+      - script.execute: hc_refresh_settings_view
 
 #
 # https://esphome.io/components/number
@@ -1009,6 +1307,8 @@ number:
     mode: box
     restore_value: true
     optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   - platform: template
     id: hc_num_return_rise
@@ -1023,6 +1323,8 @@ number:
     mode: box
     restore_value: true
     optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   - platform: template
     id: hc_num_min_return_temp
@@ -1037,6 +1339,8 @@ number:
     mode: box
     restore_value: true
     optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   - platform: template
     id: hc_num_disinfection_rise
@@ -1051,6 +1355,8 @@ number:
     mode: box
     restore_value: true
     optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   - platform: template
     id: hc_num_pump_flow_rate
@@ -1065,6 +1371,8 @@ number:
     mode: box
     restore_value: true
     optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   #
   # ECO Level
@@ -1088,6 +1396,7 @@ number:
       - script.execute: hc_rebuild_matrix_json
       - script.execute: hc_refresh_matrix_view
       - script.execute: hc_update_gui_state
+      - script.execute: hc_refresh_settings_view
 
   #
   # Matrix Edit Value
@@ -1123,6 +1432,30 @@ number:
           id: backlight
           brightness: !lambda 'return x / 255.0f;'
           transition_length: 0s
+    on_value:
+      - script.execute: hc_refresh_settings_view
+
+  #
+  # Display Timeout
+  #
+  # Nach so vielen Sekunden ohne Berührung dimmt das Backlight ab und das
+  # Display springt von Matrix-/Settings-/Info-Seiten zur Hauptseite zurück.
+  #
+  - platform: template
+    id: hc_num_display_timeout
+    name: Display Timeout
+    icon: mdi:timer-sand
+    entity_category: config
+    unit_of_measurement: "s"
+    min_value: 10
+    max_value: 300
+    step: 5
+    initial_value: 30
+    mode: box
+    restore_value: true
+    optimistic: true
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
 #
 # https://esphome.io/components/select
@@ -1131,6 +1464,30 @@ number:
 # nicht auf dem Display. Keiner der vier Selects wird restored (README).
 #
 select:
+
+  #
+  # Pump Mode
+  #
+  # Taktung der "Scheduled"-Läufe (Wasserzug/Desinfektion/Stagnation sind
+  # davon unberührt), analog zu den Zirkulationspumpen-Einstellungen einer
+  # Wolf CHA-7: Zirk100 = Dauerbetrieb bis zum normalen Temperatur-Stopp,
+  # Zirk50 = 5 min ein/5 min aus, Zirk20 = 2 min ein/8 min aus - jeweils für
+  # die Dauer des aktiven Lernmatrix-Slots.
+  #
+  - platform: template
+    id: hc_sel_pump_mode
+    name: Pump Mode
+    icon: mdi:sync
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "Zirk100"
+    options:
+      - "Zirk100"
+      - "Zirk50"
+      - "Zirk20"
+    on_value:
+      - script.execute: hc_refresh_settings_view
 
   - platform: template
     id: hc_sel_matrix_day
@@ -1424,6 +1781,7 @@ text_sensor:
   # ESPHome Version
   #
   - platform: version
+    id: hc_ts_esphome_version
     name: ESPHome Version
     icon: mdi:new-box
     entity_category: diagnostic
@@ -1441,17 +1799,48 @@ text_sensor:
       return {"$version"};
 
   #
+  # Author
+  #
+  - platform: template
+    id: hc_ts_author
+    name: Author
+    icon: mdi:account
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      return {"${author_name}"};
+
+  #
+  # Build
+  #
+  - platform: template
+    id: hc_ts_build
+    name: Build
+    icon: mdi:clock-outline
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      return {std::string(__DATE__ " " __TIME__)};
+
+  #
   # WiFi Information
   # https://esphome.io/components/text_sensor/wifi_info
   #
   - platform: wifi_info
     ssid:
+      id: hc_ts_ssid
       name: SSID
       icon: mdi:wifi-star
       entity_category: diagnostic
     ip_address:
+      id: hc_ts_ip
       name: IP Address
       icon: mdi:ip-network-outline
+      entity_category: diagnostic
+    mac_address:
+      id: hc_ts_mac
+      name: MAC Address
+      icon: mdi:lan
       entity_category: diagnostic
 
 #
@@ -1463,8 +1852,12 @@ sensor:
   # Outlet Temperature
   # https://esphome.io/components/sensor/dallas_temp
   #
-  # Treibt die Wasserzug-Erkennung über on_value (1 s Intervall) - unabhängig
-  # von loop()-Stockern durch Display/Touch.
+  # Treibt die Wasserzug-Erkennung über on_value - unabhängig von
+  # loop()-Stockern durch Display/Touch. update_interval bewusst bei 2s statt
+  # 1s: zwei DS18B20 am selben Bus brauchen bei 12-Bit-Auflösung je ~750ms
+  # Wandlungszeit, das war bei 1s zu knapp bemessen. Die volle 12-Bit-Auflösung
+  # bleibt erhalten, weil die Ratenerkennung (0,010 °C/s) feine Temperaturstufen
+  # braucht - eine geringere Auflösung hätte das verschlechtert.
   #
   # ACHTUNG: address: nach dem ersten Boot aus dem Log ("Found devices:") ersetzen
   # - beide DS18B20 teilen sich den Bus an ${PIN_ONEWIRE}.
@@ -1475,7 +1868,7 @@ sensor:
     id: hc_outlet_temp
     name: Outlet Temperature
     icon: mdi:thermometer-chevron-up
-    update_interval: 1s
+    update_interval: 2s
     accuracy_decimals: 2
     on_value:
       - lambda: 'id(hc_water_draw_eval)->execute(x);'
@@ -1493,7 +1886,7 @@ sensor:
     id: hc_return_temp
     name: Return Temperature
     icon: mdi:thermometer-chevron-down
-    update_interval: 1s
+    update_interval: 2s
     accuracy_decimals: 2
     on_value:
       - lvgl.label.update:
@@ -1534,6 +1927,7 @@ sensor:
   # https://esphome.io/components/sensor/uptime
   #
   - platform: uptime
+    id: hc_sensor_uptime
     name: Uptime
     icon: mdi:timer-outline
     type: seconds
@@ -1569,7 +1963,7 @@ sensor:
 #
 # https://esphome.io/components/display
 #
-# Gleiches Panel-Preset wie ../CYD-Alarm-Clock/cyd-alarm-clock.yaml
+# Panel-Preset für den CYD (Sunton ESP32-2432S024R)
 #
 display:
   - platform: mipi_spi
@@ -1592,14 +1986,19 @@ display:
       height: 240
     transform:
       swap_xy: true
-      mirror_x: true
-      mirror_y: false
+      mirror_x: false
+      mirror_y: true
 
 #
 # https://esphome.io/components/lvgl
 #
-# Zwei Seiten: Hauptseite (Temperaturen, Status, Bedienung) und die
-# Lernmatrix-Tagesansicht (Matrix-Editor bleibt - wie im Original - HA/Web-only).
+# Settings- und Info-Seiten (vier Seiten im gemeinsamen Blätter-Zyklus)
+# teilen sich wiederkehrende Bausteine (Kopfzeile mit Vor/Zurück/Schließen-
+# Icons, Zeilen aus Label+Stepper) über YAML-Anker/Merge-Keys (&name /
+# <<: *name) - die Anker werden beim ersten Vorkommen (Settings 1/4)
+# definiert und auf den folgenden Seiten nur noch mit den abweichenden
+# Feldern (y-Position, Text, Ziel-Entität) überschrieben. Die Lernmatrix
+# ist kein Teil dieses Zyklus (siehe deren eigener Kommentar weiter unten).
 #
 lvgl:
   pages:
@@ -1625,13 +2024,7 @@ lvgl:
         - label:
             x: 10
             y: 12
-            text: "Smart"
-            text_font: hc_f20
-            text_color: 0xFFB340
-        - label:
-            x: 62
-            y: 12
-            text: "Circ"
+            text: "SmartCircPump"
             text_font: hc_f20
             text_color: 0xF5F6FA
         - label:
@@ -1644,30 +2037,36 @@ lvgl:
             text_font: hc_f13
             text_color: 0x4FA3E3
         - label:
-            x: 15
+            x: 0
             y: 44
+            width: 160
+            text_align: CENTER
             text: "OUTLET"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
             id: hc_lbl_outlet_val
-            x: 15
+            x: 0
             y: 58
-            width: 140
+            width: 160
+            text_align: CENTER
             text: "--.-°"
             text_font: hc_f_temp
             text_color: 0xF5F6FA
         - label:
-            x: 170
+            x: 160
             y: 44
+            width: 160
+            text_align: CENTER
             text: "RETURN"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
             id: hc_lbl_return_val
-            x: 170
+            x: 160
             y: 58
-            width: 140
+            width: 160
+            text_align: CENTER
             text: "--.-°"
             text_font: hc_f_temp
             text_color: 0xF5F6FA
@@ -1709,7 +2108,7 @@ lvgl:
         - button:
             x: 5
             y: 196
-            width: 75
+            width: 57
             height: 36
             radius: 6
             bg_color: 0x252A36
@@ -1723,9 +2122,9 @@ lvgl:
             on_short_click:
               - button.press: hc_btn_run_pump
         - button:
-            x: 85
+            x: 68
             y: 196
-            width: 75
+            width: 57
             height: 36
             radius: 6
             bg_color: 0x252A36
@@ -1739,9 +2138,9 @@ lvgl:
             on_short_click:
               - switch.toggle: hc_sw_pump_enable
         - button:
-            x: 165
+            x: 131
             y: 196
-            width: 75
+            width: 57
             height: 36
             radius: 6
             bg_color: 0x252A36
@@ -1755,9 +2154,9 @@ lvgl:
             on_short_click:
               - switch.toggle: hc_sw_learning_enable
         - button:
-            x: 245
+            x: 194
             y: 196
-            width: 70
+            width: 57
             height: 36
             radius: 6
             bg_color: 0x252A36
@@ -1772,304 +2171,1824 @@ lvgl:
               - script.execute: hc_refresh_matrix_view
               - lvgl.page.show:
                   id: hc_page_matrix
-                  animation: OVER_LEFT
-                  time: 200ms
+                  animation: MOVE_LEFT
+                  time: 250ms
+        - button:
+            x: 257
+            y: 196
+            width: 58
+            height: 36
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0493"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - script.execute: hc_refresh_settings_view
+              - lvgl.page.show:
+                  id: hc_page_settings
+                  animation: MOVE_LEFT
+                  time: 250ms
+
+
 
     #
-    # Lernmatrix-Tagesansicht (nur Anzeige, Editieren läuft über HA/Web-UI)
+    # Lernmatrix (alle Wochentage auf einer Seite, reine Anzeige - editiert wird
+    # über HA/Web-UI). Übernimmt nur den optischen Stil der Settings-/Info-
+    # Seiten (Titel, Schließen-Icon), ist aber kein Teil von deren Blätter-
+    # Zyklus - nur per MATRIX-Taste auf der Hauptseite erreichbar.
     #
     - id: hc_page_matrix
       bg_color: 0x111319
       pad_all: 0
       scrollbar_mode: "OFF"
       widgets:
-        # Ganzflächiger, unsichtbarer Tipp-Button: zurück zur Hauptseite.
-        # Muss zuerst in der Liste stehen, damit die drei echten Buttons
-        # darunter weiterhin ihre eigenen kurzen Taps bekommen.
         - button:
-            x: 0
-            y: 0
-            width: 320
-            height: 240
-            bg_opa: 0%
+            x: 44
+            y: 4
+            width: 34
+            height: 28
+            radius: 6
+            bg_color: 0x252A36
             shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0156"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
             on_short_click:
-              - lvgl.page.show: hc_page_main
+              - lvgl.page.show:
+                  id: hc_page_main
+                  animation: MOVE_RIGHT
+                  time: 250ms
         - label:
-            id: hc_lbl_matrix_day
-            x: 0
-            y: 6
-            width: 320
+            x: 85
+            y: 10
+            width: 150
             text_align: CENTER
             text: "Learning Matrix"
             text_font: hc_f16
             text_color: 0xF5F6FA
         - label:
-            x: 15
-            y: 32
+            x: 28
+            y: 34
             text: "0"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
-            x: 84
-            y: 32
+            x: 97
+            y: 34
             text: "6"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
-            x: 155
-            y: 32
+            x: 166
+            y: 34
             text: "12"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
-            x: 227
-            y: 32
+            x: 236
+            y: 34
             text: "18"
             text_font: hc_f11
             text_color: 0x8C95A8
         - label:
-            x: 296
-            y: 32
+            x: 300
+            y: 34
             text: "24"
             text_font: hc_f11
             text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 52
+            width: 24
+            text: "Mo"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 75
+            width: 24
+            text: "Tu"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 98
+            width: 24
+            text: "We"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 121
+            width: 24
+            text: "Th"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 144
+            width: 24
+            text: "Fr"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 167
+            width: 24
+            text: "Sa"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            x: 2
+            y: 190
+            width: 24
+            text: "Su"
+            text_font: hc_f11
+            text_color: 0x8C95A8
         - obj:
-            id: hc_seg_00
-            x: 15
-            y: 54
+            id: hc_seg_0_00
+            x: 28
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_01
-            x: 27
-            y: 54
+            id: hc_seg_0_01
+            x: 40
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_02
-            x: 39
-            y: 54
+            id: hc_seg_0_02
+            x: 52
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_03
-            x: 51
-            y: 54
+            id: hc_seg_0_03
+            x: 64
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_04
-            x: 63
-            y: 54
+            id: hc_seg_0_04
+            x: 76
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_05
-            x: 75
-            y: 54
-            width: 13
-            height: 90
-            bg_color: 0x2A2E38
-            border_width: 0
-            radius: 0
-            pad_all: 0
-        - obj:
-            id: hc_seg_06
+            id: hc_seg_0_05
             x: 88
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_07
+            id: hc_seg_0_06
             x: 100
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_08
+            id: hc_seg_0_07
             x: 112
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_09
+            id: hc_seg_0_08
             x: 124
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_10
+            id: hc_seg_0_09
             x: 136
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_11
+            id: hc_seg_0_10
             x: 148
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_12
+            id: hc_seg_0_11
             x: 160
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_13
+            id: hc_seg_0_12
             x: 172
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_14
+            id: hc_seg_0_13
             x: 184
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_15
+            id: hc_seg_0_14
             x: 196
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_16
+            id: hc_seg_0_15
             x: 208
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_17
+            id: hc_seg_0_16
             x: 220
-            y: 54
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_18
+            id: hc_seg_0_17
             x: 232
-            y: 54
-            width: 13
-            height: 90
+            y: 48
+            width: 12
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_19
-            x: 245
-            y: 54
+            id: hc_seg_0_18
+            x: 244
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_20
-            x: 257
-            y: 54
+            id: hc_seg_0_19
+            x: 256
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_21
-            x: 269
-            y: 54
+            id: hc_seg_0_20
+            x: 268
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_22
-            x: 281
-            y: 54
+            id: hc_seg_0_21
+            x: 280
+            y: 48
             width: 12
-            height: 90
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
             pad_all: 0
         - obj:
-            id: hc_seg_23
-            x: 293
-            y: 54
+            id: hc_seg_0_22
+            x: 292
+            y: 48
             width: 12
-            height: 90
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_0_23
+            x: 304
+            y: 48
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_00
+            x: 28
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_01
+            x: 40
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_02
+            x: 52
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_03
+            x: 64
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_04
+            x: 76
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_05
+            x: 88
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_06
+            x: 100
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_07
+            x: 112
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_08
+            x: 124
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_09
+            x: 136
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_10
+            x: 148
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_11
+            x: 160
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_12
+            x: 172
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_13
+            x: 184
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_14
+            x: 196
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_15
+            x: 208
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_16
+            x: 220
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_17
+            x: 232
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_18
+            x: 244
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_19
+            x: 256
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_20
+            x: 268
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_21
+            x: 280
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_22
+            x: 292
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_1_23
+            x: 304
+            y: 71
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_00
+            x: 28
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_01
+            x: 40
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_02
+            x: 52
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_03
+            x: 64
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_04
+            x: 76
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_05
+            x: 88
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_06
+            x: 100
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_07
+            x: 112
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_08
+            x: 124
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_09
+            x: 136
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_10
+            x: 148
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_11
+            x: 160
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_12
+            x: 172
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_13
+            x: 184
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_14
+            x: 196
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_15
+            x: 208
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_16
+            x: 220
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_17
+            x: 232
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_18
+            x: 244
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_19
+            x: 256
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_20
+            x: 268
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_21
+            x: 280
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_22
+            x: 292
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_2_23
+            x: 304
+            y: 94
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_00
+            x: 28
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_01
+            x: 40
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_02
+            x: 52
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_03
+            x: 64
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_04
+            x: 76
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_05
+            x: 88
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_06
+            x: 100
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_07
+            x: 112
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_08
+            x: 124
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_09
+            x: 136
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_10
+            x: 148
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_11
+            x: 160
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_12
+            x: 172
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_13
+            x: 184
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_14
+            x: 196
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_15
+            x: 208
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_16
+            x: 220
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_17
+            x: 232
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_18
+            x: 244
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_19
+            x: 256
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_20
+            x: 268
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_21
+            x: 280
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_22
+            x: 292
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_3_23
+            x: 304
+            y: 117
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_00
+            x: 28
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_01
+            x: 40
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_02
+            x: 52
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_03
+            x: 64
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_04
+            x: 76
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_05
+            x: 88
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_06
+            x: 100
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_07
+            x: 112
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_08
+            x: 124
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_09
+            x: 136
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_10
+            x: 148
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_11
+            x: 160
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_12
+            x: 172
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_13
+            x: 184
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_14
+            x: 196
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_15
+            x: 208
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_16
+            x: 220
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_17
+            x: 232
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_18
+            x: 244
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_19
+            x: 256
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_20
+            x: 268
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_21
+            x: 280
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_22
+            x: 292
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_4_23
+            x: 304
+            y: 140
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_00
+            x: 28
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_01
+            x: 40
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_02
+            x: 52
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_03
+            x: 64
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_04
+            x: 76
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_05
+            x: 88
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_06
+            x: 100
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_07
+            x: 112
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_08
+            x: 124
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_09
+            x: 136
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_10
+            x: 148
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_11
+            x: 160
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_12
+            x: 172
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_13
+            x: 184
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_14
+            x: 196
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_15
+            x: 208
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_16
+            x: 220
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_17
+            x: 232
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_18
+            x: 244
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_19
+            x: 256
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_20
+            x: 268
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_21
+            x: 280
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_22
+            x: 292
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_5_23
+            x: 304
+            y: 163
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_00
+            x: 28
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_01
+            x: 40
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_02
+            x: 52
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_03
+            x: 64
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_04
+            x: 76
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_05
+            x: 88
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_06
+            x: 100
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_07
+            x: 112
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_08
+            x: 124
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_09
+            x: 136
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_10
+            x: 148
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_11
+            x: 160
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_12
+            x: 172
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_13
+            x: 184
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_14
+            x: 196
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_15
+            x: 208
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_16
+            x: 220
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_17
+            x: 232
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_18
+            x: 244
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_19
+            x: 256
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_20
+            x: 268
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_21
+            x: 280
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_22
+            x: 292
+            y: 186
+            width: 12
+            height: 20
+            bg_color: 0x2A2E38
+            border_width: 0
+            radius: 0
+            pad_all: 0
+        - obj:
+            id: hc_seg_6_23
+            x: 304
+            y: 186
+            width: 12
+            height: 20
             bg_color: 0x2A2E38
             border_width: 0
             radius: 0
@@ -2077,61 +3996,715 @@ lvgl:
         - label:
             id: hc_lbl_matrix_eco
             x: 0
-            y: 152
+            y: 218
             width: 320
             text_align: CENTER
             text: "ECO 120"
             text_font: hc_f13
             text_color: 0x4FA3E3
-        - button:
+    - id: hc_page_settings
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - button: &btn_prev
+            x: 5
+            y: 4
+            width: 34
+            height: 28
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0141"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_info
+                  animation: MOVE_RIGHT
+                  time: 250ms
+        - &btn_close
+          button:
+            x: 44
+            y: 4
+            width: 34
+            height: 28
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0156"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_main
+                  animation: MOVE_RIGHT
+                  time: 250ms
+        - label: &title_style
+            x: 85
+            y: 10
+            width: 150
+            text_align: CENTER
+            text: "Settings 1/4"
+            text_font: hc_f16
+            text_color: 0xF5F6FA
+        - button: &btn_next
+            x: 281
+            y: 4
+            width: 34
+            height: 28
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0142"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_settings2
+                  animation: MOVE_LEFT
+                  time: 250ms
+        # Pump Enable
+        - label: &row_label
             x: 10
-            y: 180
-            width: 60
-            height: 50
-            radius: 8
+            y: 48
+            width: 150
+            text: "Pump Enable"
+            text_font: hc_f16
+            text_color: 0xD5D9E2
+        - button: &toggle_btn
+            x: 165
+            y: 42
+            width: 145
+            height: 32
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  id: hc_lbl_set_pump_val
+                  align: CENTER
+                  text: "ON"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_pump_enable
+        # Learning Enabled
+        - label:
+            <<: *row_label
+            y: 86
+            text: "Learning"
+        - button:
+            <<: *toggle_btn
+            y: 80
+            widgets:
+              - label:
+                  id: hc_lbl_set_learn_val
+                  align: CENTER
+                  text: "ON"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_learning_enable
+        # Status LED
+        - label:
+            <<: *row_label
+            y: 124
+            text: "Status LED"
+        - button:
+            <<: *toggle_btn
+            y: 118
+            widgets:
+              - label:
+                  id: hc_lbl_set_led_val
+                  align: CENTER
+                  text: "ON"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_led_enable
+        # WiFi Enable
+        - label:
+            <<: *row_label
+            y: 162
+            text: "WiFi Enable"
+        - button:
+            <<: *toggle_btn
+            y: 156
+            widgets:
+              - label:
+                  id: hc_lbl_set_wifi_val
+                  align: CENTER
+                  text: "ON"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - switch.toggle: hc_sw_wifi_enable
+        # ECO Level
+        - label:
+            <<: *row_label
+            y: 200
+            text: "ECO Level"
+        - label: &num_value
+            id: hc_lbl_set_eco_val
+            x: 165
+            y: 200
+            width: 55
+            text_align: RIGHT
+            text: "120"
+            text_font: hc_f16
+            text_color: 0xF5F6FA
+        - button: &minus_btn
+            x: 228
+            y: 194
+            width: 38
+            height: 32
+            radius: 6
             bg_color: 0x252A36
             shadow_width: 0
             widgets:
               - label:
                   align: CENTER
-                  text: "<"
+                  text: "-"
                   text_font: hc_f16
                   text_color: 0xF5F6FA
             on_short_click:
-              - lambda: |-
-                  id(hc_matrix_view_day) = (id(hc_matrix_view_day) + 6) % 7;
-              - script.execute: hc_refresh_matrix_view
+              - number.decrement:
+                  id: hc_num_eco_level
+                  cycle: false
+        - button: &plus_btn
+            x: 272
+            y: 194
+            width: 38
+            height: 32
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "+"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - number.increment:
+                  id: hc_num_eco_level
+                  cycle: false
+
+    #
+    # Settings 2/4: weitere Feinjustierung
+    #
+    - id: hc_page_settings2
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
         - button:
-            x: 80
-            y: 180
+            <<: *btn_prev
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_settings
+                  animation: MOVE_RIGHT
+                  time: 250ms
+        - *btn_close
+        - label:
+            <<: *title_style
+            text: "Settings 2/4"
+        - button:
+            <<: *btn_next
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_settings3
+                  animation: MOVE_LEFT
+                  time: 250ms
+        # Display Brightness
+        - label:
+            <<: *row_label
+            y: 48
+            text: "Brightness"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_bright_val
+            y: 48
+            text: "64"
+        - button:
+            <<: *minus_btn
+            y: 42
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_display_brightness
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 42
+            on_short_click:
+              - number.increment:
+                  id: hc_num_display_brightness
+                  cycle: false
+        # Outlet Rise Threshold
+        - label:
+            <<: *row_label
+            y: 86
+            text: "Outlet Rise"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_outlet_rise_val
+            y: 86
+            text: "1.0"
+        - button:
+            <<: *minus_btn
+            y: 80
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_outlet_rise
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 80
+            on_short_click:
+              - number.increment:
+                  id: hc_num_outlet_rise
+                  cycle: false
+        # Return Rise Target
+        - label:
+            <<: *row_label
+            y: 124
+            text: "Return Rise"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_return_rise_val
+            y: 124
+            text: "5.0"
+        - button:
+            <<: *minus_btn
+            y: 118
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_return_rise
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 118
+            on_short_click:
+              - number.increment:
+                  id: hc_num_return_rise
+                  cycle: false
+        # Minimum Return Temp
+        - label:
+            <<: *row_label
+            y: 162
+            text: "Min Return"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_min_return_val
+            y: 162
+            text: "30"
+        - button:
+            <<: *minus_btn
+            y: 156
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_min_return_temp
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 156
+            on_short_click:
+              - number.increment:
+                  id: hc_num_min_return_temp
+                  cycle: false
+        # Disinfection Temp Rise
+        - label:
+            <<: *row_label
+            y: 200
+            text: "Disinfect Rise"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_disinfect_val
+            y: 200
+            text: "10"
+        - button:
+            <<: *minus_btn
+            y: 194
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_disinfection_rise
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 194
+            on_short_click:
+              - number.increment:
+                  id: hc_num_disinfection_rise
+                  cycle: false
+
+    #
+    # Settings 3/4: Durchflussrate, Lernmatrix-Aktionen, Pump Mode, Display Timeout
+    # - wie alle Settings-Seiten immer genau 5 Zeilen im selben Raster.
+    #
+    - id: hc_page_settings3
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - button:
+            <<: *btn_prev
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_settings2
+                  animation: MOVE_RIGHT
+                  time: 250ms
+        - *btn_close
+        - label:
+            <<: *title_style
+            text: "Settings 3/4"
+        - button:
+            <<: *btn_next
+            on_short_click:
+              - script.execute: hc_refresh_settings_view
+              - lvgl.page.show:
+                  id: hc_page_info
+                  animation: MOVE_LEFT
+                  time: 250ms
+        # Pump Flow Rate
+        - label:
+            <<: *row_label
+            y: 48
+            text: "Pump Flow Rate"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_flow_val
+            y: 48
+            text: "20"
+        - button:
+            <<: *minus_btn
+            y: 42
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_pump_flow_rate
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 42
+            on_short_click:
+              - number.increment:
+                  id: hc_num_pump_flow_rate
+                  cycle: false
+        # Save Learning Matrix
+        - label:
+            x: 10
+            y: 86
+            width: 150
+            text: "Save Matrix"
+            text_font: hc_f16
+            text_color: 0xD5D9E2
+        - button:
+            x: 165
+            y: 80
+            width: 145
+            height: 32
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F0193"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - button.press: hc_btn_save_matrix
+        # Reset Learning Matrix
+        - label:
+            x: 10
+            y: 124
+            width: 150
+            text: "Reset Matrix"
+            text_font: hc_f16
+            text_color: 0xD5D9E2
+        - button:
+            x: 165
+            y: 118
+            width: 145
+            height: 32
+            radius: 6
+            bg_color: 0x252A36
+            shadow_width: 0
+            widgets:
+              - label:
+                  align: CENTER
+                  text: "\U000F099B"
+                  text_font: hc_f_icon
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - button.press: hc_btn_reset_matrix
+        # Pump Mode
+        - label:
+            <<: *row_label
+            y: 162
+            text: "Pump Mode"
+        - button:
+            <<: *toggle_btn
+            y: 156
+            widgets:
+              - label:
+                  id: hc_lbl_set_pumpmode_val
+                  align: CENTER
+                  text: "Zirk100"
+                  text_font: hc_f16
+                  text_color: 0xF5F6FA
+            on_short_click:
+              - select.next:
+                  id: hc_sel_pump_mode
+                  cycle: true
+        # Display Timeout
+        - label:
+            <<: *row_label
+            y: 200
+            text: "Display Timeout"
+        - label:
+            <<: *num_value
+            id: hc_lbl_set_timeout_val
+            y: 200
+            text: "30"
+        - button:
+            <<: *minus_btn
+            y: 194
+            on_short_click:
+              - number.decrement:
+                  id: hc_num_display_timeout
+                  cycle: false
+        - button:
+            <<: *plus_btn
+            y: 194
+            on_short_click:
+              - number.increment:
+                  id: hc_num_display_timeout
+                  cycle: false
+    #
+    # Info 4/4: Firmware-/Netzwerk-/Speicherdaten, rein lesend
+    #
+    - id: hc_page_info
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - button:
+            <<: *btn_prev
+            on_short_click:
+              - lvgl.page.show:
+                  id: hc_page_settings3
+                  animation: MOVE_RIGHT
+                  time: 250ms
+        - *btn_close
+        - label:
+            <<: *title_style
+            text: "Info 4/4"
+        - button:
+            <<: *btn_next
+            on_short_click:
+              - script.execute: hc_refresh_settings_view
+              - lvgl.page.show:
+                  id: hc_page_settings
+                  animation: MOVE_LEFT
+                  time: 250ms
+        - label:
+            x: 10
+            y: 40
+            width: 140
+            text: "Firmware"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_firmware
+            x: 150
+            y: 40
             width: 160
-            height: 50
-            radius: 8
-            bg_color: 0x252A36
-            shadow_width: 0
-            widgets:
-              - label:
-                  align: CENTER
-                  text: "BACK"
-                  text_font: hc_f13
-                  text_color: 0xF5F6FA
-            on_short_click:
-              - lvgl.page.show: hc_page_main
-        - button:
-            x: 250
-            y: 180
-            width: 60
-            height: 50
-            radius: 8
-            bg_color: 0x252A36
-            shadow_width: 0
-            widgets:
-              - label:
-                  align: CENTER
-                  text: ">"
-                  text_font: hc_f16
-                  text_color: 0xF5F6FA
-            on_short_click:
-              - lambda: |-
-                  id(hc_matrix_view_day) = (id(hc_matrix_view_day) + 1) % 7;
-              - script.execute: hc_refresh_matrix_view
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 58
+            width: 140
+            text: "Author"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_author
+            x: 150
+            y: 58
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 76
+            width: 140
+            text: "Build"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_build
+            x: 150
+            y: 76
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 94
+            width: 140
+            text: "ESPHome"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_esphome
+            x: 150
+            y: 94
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 112
+            width: 140
+            text: "SSID"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_ssid
+            x: 150
+            y: 112
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 130
+            width: 140
+            text: "IP Address"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_ip
+            x: 150
+            y: 130
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 148
+            width: 140
+            text: "WiFi Signal"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_signal
+            x: 150
+            y: 148
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 166
+            width: 140
+            text: "MAC Address"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_mac
+            x: 150
+            y: 166
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+        - label:
+            x: 10
+            y: 184
+            width: 140
+            text: "Uptime"
+            text_font: hc_f11
+            text_color: 0x8C95A8
+        - label:
+            id: hc_lbl_info_uptime
+            x: 150
+            y: 184
+            width: 160
+            text_align: RIGHT
+            text: ""
+            text_font: hc_f11
+            text_color: 0xF5F6FA
+
+    #
+    # OTA-Fortschritt - wird nur über die on_begin/on_progress/on_end-Hooks
+    # von ota: angezeigt, keine eigene Navigation dahin.
+    #
+    - id: hc_page_ota
+      bg_color: 0x111319
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 70
+            width: 320
+            text_align: CENTER
+            text: "Updating firmware"
+            text_font: hc_f16
+            text_color: 0xF5F6FA
+        - bar:
+            id: hc_ota_bar
+            x: 40
+            y: 110
+            width: 240
+            height: 18
+            min_value: 0
+            max_value: 100
+            value: 0
+            animated: false
+            bg_color: 0x2A2E38
+        - label:
+            id: hc_lbl_ota_percent
+            x: 0
+            y: 136
+            width: 320
+            text_align: CENTER
+            text: "0%"
+            text_font: hc_f16
+            text_color: 0xF5F6FA
+        - label:
+            id: hc_lbl_ota_hint
+            x: 0
+            y: 164
+            width: 320
+            text_align: CENTER
+            text: "Please do not power off"
+            text_font: hc_f13
+            text_color: 0xFFB340

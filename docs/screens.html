@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SmartCirc - screen mockups</title>
+<style>
+  @font-face { font-family: "Barlow"; src: url("../fonts/Barlow-Medium.ttf"); }
+  @font-face { font-family: "BarlowCondensed"; src: url("../fonts/BarlowCondensed-SemiBold.ttf"); }
+  @font-face { font-family: "MDI"; src: url("../fonts/materialdesignicons-webfont.ttf"); }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #000; }
+  .screen {
+    position: relative;
+    width: 320px;
+    height: 240px;
+    background: #111319;
+    font-family: "Barlow", sans-serif;
+    overflow: hidden;
+    display: none;
+  }
+  .screen.active { display: block; }
+  .abs { position: absolute; white-space: nowrap; }
+  .icon { font-family: "MDI"; }
+  .btn {
+    position: absolute;
+    background: #252A36;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #F5F6FA;
+  }
+</style>
+</head>
+<body>
+
+<!-- Hauptseite -->
+<div class="screen" id="main">
+  <div class="abs" style="left:0;top:0;width:320px;height:5px;background:#4FA3E3;"></div>
+  <div class="abs" style="left:10px;top:10px;font-size:20px;color:#F5F6FA;">SmartCircPump</div>
+  <div class="abs" style="left:215px;top:14px;width:95px;text-align:right;font-size:13px;color:#4FA3E3;">ENABLED</div>
+  <div class="abs" style="left:0;top:42px;width:160px;text-align:center;font-size:11px;color:#8C95A8;">OUTLET</div>
+  <div class="abs" style="left:0;top:54px;width:160px;text-align:center;font-size:40px;font-family:BarlowCondensed;color:#F5F6FA;">38.5°</div>
+  <div class="abs" style="left:160px;top:42px;width:160px;text-align:center;font-size:11px;color:#8C95A8;">RETURN</div>
+  <div class="abs" style="left:160px;top:54px;width:160px;text-align:center;font-size:40px;font-family:BarlowCondensed;color:#F5F6FA;">31.2°</div>
+  <div class="abs" style="left:0;top:110px;width:320px;text-align:center;font-size:16px;color:#4FA3E3;">Standby</div>
+  <div class="abs" style="left:0;top:134px;width:320px;text-align:center;font-size:13px;color:#4FA3E3;">ECO 120</div>
+  <div class="abs" style="left:10px;top:154px;font-size:11px;color:#8C95A8;">WiFi 76%</div>
+  <div class="btn" style="left:5px;top:196px;width:57px;height:36px;font-size:11px;">START</div>
+  <div class="btn" style="left:68px;top:196px;width:57px;height:36px;font-size:11px;">PUMP</div>
+  <div class="btn" style="left:131px;top:196px;width:57px;height:36px;font-size:11px;">LEARN</div>
+  <div class="btn" style="left:194px;top:196px;width:57px;height:36px;font-size:11px;">MATRIX</div>
+  <div class="btn icon" style="left:257px;top:196px;width:58px;height:36px;font-size:20px;">&#xF0493;</div>
+</div>
+
+<!-- Lernmatrix: alle Wochentage auf einer Seite, eigenstaendig (kein Teil der Settings) -->
+<div class="screen" id="matrix">
+  <div class="btn icon" style="left:44px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0156;</div>
+  <div class="abs" style="left:85px;top:10px;width:150px;text-align:center;font-size:16px;color:#F5F6FA;">Learning Matrix</div>
+
+  <div class="abs" style="left:28px;top:34px;font-size:11px;color:#8C95A8;">0</div>
+  <div class="abs" style="left:97px;top:34px;font-size:11px;color:#8C95A8;">6</div>
+  <div class="abs" style="left:166px;top:34px;font-size:11px;color:#8C95A8;">12</div>
+  <div class="abs" style="left:236px;top:34px;font-size:11px;color:#8C95A8;">18</div>
+  <div class="abs" style="left:300px;top:34px;font-size:11px;color:#8C95A8;">24</div>
+  <div id="matrix-days"></div>
+  <div id="matrix-grid"></div>
+  <div class="abs" style="left:0;top:218px;width:320px;text-align:center;font-size:13px;color:#4FA3E3;">ECO 120</div>
+</div>
+
+<!-- Settings 1/4 -->
+<div class="screen" id="settings1">
+  <div class="btn icon" style="left:5px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0141;</div>
+  <div class="btn icon" style="left:44px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0156;</div>
+  <div class="abs" style="left:85px;top:8px;width:150px;text-align:center;font-size:16px;color:#F5F6FA;">Settings 1/4</div>
+  <div class="btn icon" style="left:281px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0142;</div>
+
+  <div class="abs" style="left:10px;top:46px;width:150px;font-size:16px;color:#D5D9E2;">Pump Enable</div>
+  <div class="btn" style="left:165px;top:42px;width:145px;height:32px;font-size:16px;">ON</div>
+
+  <div class="abs" style="left:10px;top:84px;width:150px;font-size:16px;color:#D5D9E2;">Learning</div>
+  <div class="btn" style="left:165px;top:80px;width:145px;height:32px;font-size:16px;">ON</div>
+
+  <div class="abs" style="left:10px;top:122px;width:150px;font-size:16px;color:#D5D9E2;">Status LED</div>
+  <div class="btn" style="left:165px;top:118px;width:145px;height:32px;font-size:16px;">ON</div>
+
+  <div class="abs" style="left:10px;top:160px;width:150px;font-size:16px;color:#D5D9E2;">WiFi Enable</div>
+  <div class="btn" style="left:165px;top:156px;width:145px;height:32px;font-size:16px;">ON</div>
+
+  <div class="abs" style="left:10px;top:198px;width:150px;font-size:16px;color:#D5D9E2;">ECO Level</div>
+  <div class="abs" style="left:165px;top:198px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">120</div>
+  <div class="btn" style="left:228px;top:194px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:194px;width:38px;height:32px;font-size:16px;">+</div>
+</div>
+
+<!-- Settings 2/4 -->
+<div class="screen" id="settings2">
+  <div class="btn icon" style="left:5px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0141;</div>
+  <div class="btn icon" style="left:44px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0156;</div>
+  <div class="abs" style="left:85px;top:8px;width:150px;text-align:center;font-size:16px;color:#F5F6FA;">Settings 2/4</div>
+  <div class="btn icon" style="left:281px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0142;</div>
+
+  <div class="abs" style="left:10px;top:46px;width:150px;font-size:16px;color:#D5D9E2;">Brightness</div>
+  <div class="abs" style="left:165px;top:46px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">64</div>
+  <div class="btn" style="left:228px;top:42px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:42px;width:38px;height:32px;font-size:16px;">+</div>
+
+  <div class="abs" style="left:10px;top:84px;width:150px;font-size:16px;color:#D5D9E2;">Outlet Rise</div>
+  <div class="abs" style="left:165px;top:84px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">1.0</div>
+  <div class="btn" style="left:228px;top:80px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:80px;width:38px;height:32px;font-size:16px;">+</div>
+
+  <div class="abs" style="left:10px;top:122px;width:150px;font-size:16px;color:#D5D9E2;">Return Rise</div>
+  <div class="abs" style="left:165px;top:122px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">5.0</div>
+  <div class="btn" style="left:228px;top:118px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:118px;width:38px;height:32px;font-size:16px;">+</div>
+
+  <div class="abs" style="left:10px;top:160px;width:150px;font-size:16px;color:#D5D9E2;">Min Return</div>
+  <div class="abs" style="left:165px;top:160px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">30</div>
+  <div class="btn" style="left:228px;top:156px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:156px;width:38px;height:32px;font-size:16px;">+</div>
+
+  <div class="abs" style="left:10px;top:198px;width:150px;font-size:16px;color:#D5D9E2;">Disinfect Rise</div>
+  <div class="abs" style="left:165px;top:198px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">10</div>
+  <div class="btn" style="left:228px;top:194px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:194px;width:38px;height:32px;font-size:16px;">+</div>
+</div>
+
+<!-- Settings 3/4 -->
+<div class="screen" id="settings3">
+  <div class="btn icon" style="left:5px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0141;</div>
+  <div class="btn icon" style="left:44px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0156;</div>
+  <div class="abs" style="left:85px;top:8px;width:150px;text-align:center;font-size:16px;color:#F5F6FA;">Settings 3/4</div>
+  <div class="btn icon" style="left:281px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0142;</div>
+
+  <div class="abs" style="left:10px;top:46px;width:150px;font-size:16px;color:#D5D9E2;">Pump Flow Rate</div>
+  <div class="abs" style="left:165px;top:46px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">20</div>
+  <div class="btn" style="left:228px;top:42px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:42px;width:38px;height:32px;font-size:16px;">+</div>
+
+  <div class="abs" style="left:10px;top:84px;width:150px;font-size:16px;color:#D5D9E2;">Save Matrix</div>
+  <div class="btn icon" style="left:165px;top:80px;width:145px;height:32px;font-size:18px;">&#xF0193;</div>
+
+  <div class="abs" style="left:10px;top:122px;width:150px;font-size:16px;color:#D5D9E2;">Reset Matrix</div>
+  <div class="btn icon" style="left:165px;top:118px;width:145px;height:32px;font-size:18px;">&#xF099B;</div>
+
+  <div class="abs" style="left:10px;top:160px;width:150px;font-size:16px;color:#D5D9E2;">Pump Mode</div>
+  <div class="btn" style="left:165px;top:156px;width:145px;height:32px;font-size:16px;">Zirk100</div>
+
+  <div class="abs" style="left:10px;top:198px;width:150px;font-size:16px;color:#D5D9E2;">Display Timeout</div>
+  <div class="abs" style="left:165px;top:198px;width:55px;text-align:right;font-size:16px;color:#F5F6FA;">30</div>
+  <div class="btn" style="left:228px;top:194px;width:38px;height:32px;font-size:16px;">-</div>
+  <div class="btn" style="left:272px;top:194px;width:38px;height:32px;font-size:16px;">+</div>
+</div>
+
+<!-- Info 4/4 -->
+<div class="screen" id="info">
+  <div class="btn icon" style="left:5px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0141;</div>
+  <div class="btn icon" style="left:44px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0156;</div>
+  <div class="abs" style="left:85px;top:8px;width:150px;text-align:center;font-size:16px;color:#F5F6FA;">Info 4/4</div>
+  <div class="btn icon" style="left:281px;top:4px;width:34px;height:28px;font-size:16px;">&#xF0142;</div>
+
+  <div id="info-rows"></div>
+</div>
+
+<!-- OTA -->
+<div class="screen" id="ota">
+  <div class="abs" style="left:0;top:68px;width:320px;text-align:center;font-size:16px;color:#F5F6FA;">Updating firmware</div>
+  <div class="abs" style="left:40px;top:108px;width:240px;height:18px;background:#2A2E38;border-radius:9px;overflow:hidden;">
+    <div style="width:62%;height:100%;background:#4FA3E3;"></div>
+  </div>
+  <div class="abs" style="left:0;top:134px;width:320px;text-align:center;font-size:16px;color:#F5F6FA;">62%</div>
+  <div class="abs" style="left:0;top:162px;width:320px;text-align:center;font-size:13px;color:#FFB340;">Please do not power off</div>
+</div>
+
+<script>
+// 7x24-Raster der Lernmatrix (alle Wochentage), exakte x/y/width wie im
+// Original, mit einem repräsentativen Beispielmuster je Tag eingefärbt.
+const dayNames = ["Mo","Tu","We","Th","Fr","Sa","Su"];
+const samplePerDay = [
+  [0,0,0,0,0,0,2,40,150,60,20,10,70,90,30,10,10,20,120,200,255,180,60,10],
+  [0,0,0,0,0,0,2,40,150,60,20,10,70,90,30,10,10,20,120,200,255,180,60,10],
+  [0,0,0,0,0,0,2,40,150,60,20,10,70,90,30,10,10,20,120,200,255,180,60,10],
+  [0,0,0,0,0,0,2,40,150,60,20,10,70,90,30,10,10,20,120,200,255,180,60,10],
+  [0,0,0,0,0,0,2,40,150,60,20,10,70,90,30,10,10,20,120,200,255,180,60,10],
+  [0,0,0,0,0,0,0,0,10,60,90,70,100,80,40,20,20,30,90,160,220,190,70,10],
+  [0,0,0,0,0,0,0,0,10,40,70,60,80,70,30,10,10,20,70,120,160,130,50,5],
+];
+const palette = ["#2A2E38","#3B6FA8","#3BA85C","#D98A2D","#D94D4D"];
+function colorFor(v, eco) {
+  if (v >= eco) return "#E0C840";
+  if (v === 0) return palette[0];
+  if (v < 50) return palette[1];
+  if (v < 120) return palette[2];
+  if (v < 190) return palette[3];
+  return palette[4];
+}
+const x0 = 28, gridW = 288, nCols = 24;
+const y0 = 48, rowH = 20, gap = 3, nRows = 7;
+const daysEl = document.getElementById("matrix-days");
+const gridEl = document.getElementById("matrix-grid");
+for (let d = 0; d < nRows; d++) {
+  const y = y0 + d * (rowH + gap);
+  const h = rowH;
+  const lbl = document.createElement("div");
+  lbl.className = "abs";
+  lbl.style.left = "2px"; lbl.style.top = (y + h / 2 - 6) + "px"; lbl.style.width = "24px";
+  lbl.style.fontSize = "11px"; lbl.style.color = "#8C95A8";
+  lbl.textContent = dayNames[d];
+  daysEl.appendChild(lbl);
+  for (let c = 0; c < nCols; c++) {
+    const x = Math.round(x0 + c * gridW / nCols);
+    const w = Math.round(x0 + (c + 1) * gridW / nCols) - x;
+    const cell = document.createElement("div");
+    cell.className = "abs";
+    cell.style.left = x + "px"; cell.style.top = y + "px";
+    cell.style.width = w + "px"; cell.style.height = h + "px";
+    cell.style.background = colorFor(samplePerDay[d][c], 120);
+    gridEl.appendChild(cell);
+  }
+}
+
+// Info-Seite: Label/Wert-Zeilen
+const infoRows = [
+  ["Firmware", "2026.12.19"],
+  ["Author", "carsten-walther"],
+  ["Build", "Dec 19 2026 23:20:00"],
+  ["ESPHome", "2026.11.0"],
+  ["SSID", "NetConnection"],
+  ["IP Address", "192.168.1.42"],
+  ["WiFi Signal", "-62 dBm"],
+  ["MAC Address", "AA:BB:CC:DD:EE:FF"],
+  ["Uptime", "2d 4h 13m"],
+];
+const infoEl = document.getElementById("info-rows");
+infoRows.forEach(([label, value], i) => {
+  const y = 38 + i * 18;
+  const l = document.createElement("div");
+  l.className = "abs";
+  l.style.left = "10px"; l.style.top = y + "px"; l.style.width = "140px";
+  l.style.fontSize = "11px"; l.style.color = "#8C95A8";
+  l.textContent = label;
+  infoEl.appendChild(l);
+  const v = document.createElement("div");
+  v.className = "abs";
+  v.style.left = "150px"; v.style.top = y + "px"; v.style.width = "160px";
+  v.style.textAlign = "right"; v.style.fontSize = "11px"; v.style.color = "#F5F6FA";
+  v.textContent = value;
+  infoEl.appendChild(v);
+});
+
+// Screen-Auswahl über ?screen=
+const params = new URLSearchParams(location.search);
+const want = params.get("screen") || "main";
+document.getElementById(want).classList.add("active");
+</script>
+</body>
+</html>
