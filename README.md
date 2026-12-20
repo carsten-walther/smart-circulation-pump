@@ -119,7 +119,7 @@ Das Gerät stellt unter anderem bereit:
 
 ### Lernmatrix bearbeiten
 
-Wie im Original über **Matrix Edit Day** (einzelner Tag, `Mon-Fri`, `Sat-Sun` oder `All`), **Matrix Edit From/To** (Zeitfenster) und **Matrix Edit Mode** (`Set`, `Add`, `Subtract`, `Set to ECO level`) sowie **Matrix Edit Value**, angewendet mit der Taste **Matrix Edit Apply**. Beispiel: Tag `Mon-Fri`, Von `06:00`, Bis `08:00`, Modus `Set`, Wert `120` setzt die Werktags-Morgenslots auf 120 - bei ECO-Level 120 startet die Pumpe dann dort automatisch.
+Über **Matrix Edit Day** (einzelner Tag, `Mon-Fri`, `Sat-Sun` oder `All`), **Matrix Edit From/To** (Zeitfenster) und **Matrix Edit Mode** (`Set`, `Add`, `Subtract`, `Set to ECO level`) sowie **Matrix Edit Value**, angewendet mit der Taste **Matrix Edit Apply**. Beispiel: Tag `Mon-Fri`, Von `06:00`, Bis `08:00`, Modus `Set`, Wert `120` setzt die Werktags-Morgenslots auf 120 - bei ECO-Level 120 startet die Pumpe dann dort automatisch.
 
 Die volle Matrix (7×48 Werte plus ECO-Level) steht als JSON im Textsensor **Learning Matrix JSON**. Da ein Home-Assistant-Status auf 255 Zeichen begrenzt ist, lässt sich der volle Inhalt nur über einen REST-Sensor abholen, der direkt die Web-API des Geräts anspricht:
 
@@ -178,9 +178,9 @@ Danach die beiden DS18B20-Adressen aus dem Log eintragen (siehe [Hardware](#hard
 | Pumpe startet bei jedem Zapfen, obwohl gerade gelaufen | Normalverhalten: Die Sperre von 30 Minuten seit dem letzten Lauf greift nur für Wasserzug, nicht für manuelle/Zeitplan-Starts |
 | Kein Lernen trotz Zapfung | Schalter **Learning Enabled** prüfen und ob die Uhrzeit synchronisiert ist (sntp) |
 
-## Abweichungen vom Original
+## Design-Entscheidungen
 
-- Kein rundes AMOLED-Display, keine Rotary-Encoder-Bedienung, kein Smart-Plug - stattdessen ein 320×240-Touchscreen mit angepasster GUI (Hauptseite + Lernmatrix) und direktem GPIO-Relais.
-- Statt des handgeschriebenen Flash-Formats mit Magic-Word/Version/Checksum nutzt die Lernmatrix ESPHomes eingebauten `globals: restore_value`-Mechanismus.
+- 320×240-Touchscreen mit eigener GUI (Hauptseite + Lernmatrix) und direktem GPIO-Relais, kein rundes Display, keine Rotary-Encoder-Bedienung, kein Smart-Plug.
+- Die Lernmatrix nutzt ESPHomes eingebauten `globals: restore_value`-Mechanismus statt eines selbstgeschriebenen Flash-Formats mit Magic-Word/Version/Checksum.
 - Kein physischer Taster: Start/Stopp, Lernen ein/aus und Matrix-Reset sind eigene Bedienelemente statt Tastendruck-Dauer.
-- Der Matrix-Editor ist - wie im Original - nur über Home Assistant/Web-UI bedienbar, nicht auf dem Display.
+- Der Matrix-Editor ist nur über Home Assistant/Web-UI bedienbar, nicht auf dem Display.
